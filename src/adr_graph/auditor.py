@@ -68,6 +68,7 @@ class AuditResult:
             "invariants_checked": self.invariants_checked,
             "invariants_passed": self.invariants_passed,
             "invariants_violated": self.invariants_violated,
+            "vacuous": self.invariants_checked == 0,
             "checks": [
                 {
                     "id": c.id,
@@ -430,6 +431,11 @@ def audit_diff(
         )
         recommendations.append(
             "If this change is an intentional architecture evolution, propose a superseding ADR using `supersede` or `propose_adr`."
+        )
+    elif passed_count == 0:
+        recommendations.append(
+            "0 invariants verified: no governing ADR declares an `expect:` requirement for these files, "
+            "so this pass is vacuous. Finding no violation is not evidence of compliance."
         )
     elif governing_adrs_map:
         recommendations.append(

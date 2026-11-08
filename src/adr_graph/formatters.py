@@ -1012,7 +1012,13 @@ def format_audit_diff(res: dict[str, Any]) -> ToolResult:
     unindexed = res.get("unindexed_files", [])
     recs = res.get("recommendations", [])
 
-    md = "### Status: " + ("✅ All Invariants Satisfied" if ok else "❌ Architectural Violations Detected") + "\n\n"
+    if not ok:
+        status_line = "❌ Architectural Violations Detected"
+    elif res.get("invariants_checked", 0) == 0:
+        status_line = "⚠️ Nothing Verified (0 invariants checked — this pass is vacuous)"
+    else:
+        status_line = "✅ All Invariants Satisfied"
+    md = "### Status: " + status_line + "\n\n"
     md += f"- **Files Audited:** `{len(files)}`\n"
     md += f"- **Governing ADRs:** `{len(gov_adrs)}`\n"
     md += f"- **Invariants Checked:** `{res.get('invariants_checked', 0)}` "
@@ -1063,7 +1069,12 @@ def format_audit_diff(res: dict[str, Any]) -> ToolResult:
     with PrefabApp(title="Architectural Diff Audit") as app:
         with c.Column(gap=4, css_class="p-6"):
             c.Heading("Architectural Diff Audit", level=2)
-            c.Badge("All Invariants Passed" if ok else "Violations Detected", variant="success" if ok else "destructive")
+            badge_label, badge_variant = (
+                ("Violations Detected", "destructive") if not ok
+                else ("Nothing Verified", "warning") if res.get("invariants_checked", 0) == 0
+                else ("All Invariants Passed", "success")
+            )
+            c.Badge(badge_label, variant=badge_variant)
             if violations:
                 c.Heading("Violations", level=3)
                 c.DataTable(

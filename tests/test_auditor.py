@@ -298,3 +298,33 @@ def test_cli_subcommands(project_repo, capsys):
     out2, _ = capsys.readouterr()
     assert "ADR-1" in out2
     assert "AUTH-01" in out2
+
+
+def test_audit_diff_vacuous_when_no_invariants_verified(project_repo):
+    """Green by absence: a pass that verified nothing must not read as a pass."""
+    repo_root, adr_dir = project_repo
+    g = Graph.build(adr_dir)
+
+    res = audit_diff(g, files=["src/utils/math.py"], repo_root=repo_root)
+    d = res.to_dict()
+    assert res.ok is True  # no violations: CI exit semantics are unchanged
+    assert d["vacuous"] is True
+    assert any("vacuous" in r for r in d["recommendations"])
+    assert not any("verified invariants passed" in r for r in d["recommendations"])
+
+    tr = format_audit_diff(d)
+    assert "Nothing Verified" in tr.content[0].text
+    assert "All Invariants Satisfied" not in tr.content[0].text
+    assert "Nothing Verified" in str(tr.structured_content)
+
+
+def test_audit_diff_not_vacuous_when_invariants_pass(project_repo):
+    repo_root, adr_dir = project_repo
+    g = Graph.build(adr_dir)
+
+    res = audit_diff(g, files=["src/auth/config.ts", "src/db/pool.py"], repo_root=repo_root)
+    d = res.to_dict()
+    assert d["vacuous"] is False
+    tr = format_audit_diff(d)
+    assert "All Invariants Satisfied" in tr.content[0].text
+    assert "Nothing Verified" not in tr.content[0].text
