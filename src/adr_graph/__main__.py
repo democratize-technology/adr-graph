@@ -113,11 +113,19 @@ def _cli(argv: list[str]) -> int:
             rest.pop(idx + 1)
         rest.pop(idx)
 
+    baseline_arg = None
+    if "--baseline" in rest:
+        idx = rest.index("--baseline")
+        if idx + 1 < len(rest):
+            baseline_arg = rest[idx + 1]
+            rest.pop(idx + 1)
+        rest.pop(idx)
+
     force = "--force" in rest
     rest = [a for a in rest if a != "--force"]
 
     if cmd == "validate":
-        rep = Graph.build(resolve_root(rest[0] if rest else None)).report()
+        rep = Graph.build(resolve_root(rest[0] if rest else None)).report(baseline=baseline_arg)
         _emit(rep)
         return 0 if rep["ok"] else 1
     if cmd == "singletons":

@@ -21,11 +21,14 @@ from typing import Any
 
 import yaml
 
-_NUM = re.compile(r"ADR-0*(\d+)", re.I)
+_NUM = re.compile(r"ADR-0*(\d+)", re.IGNORECASE)
+# A suffixed id (ADR-9906-READINESS) is a distinct document, never the bare number.
+# Suffix tokens are upper-case so lower-case slugs (ADR-3521-kms-...) still mean ADR-3521.
+_NUM_SUFFIX = re.compile(r"ADR-0*(\d+)((?:-[A-Z0-9]+)+)?")
 _FILENUM = re.compile(r"^0*(\d+)\b")
 _WIKI = re.compile(r"\[\[([^\[\]]+)\]\]")
 _MDLINK = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
-_FM_SPLIT = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.S)
+_FM_SPLIT = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
 
 
 def canon(text: object) -> str | None:
@@ -35,6 +38,9 @@ def canon(text: object) -> str | None:
     s = str(text).strip()
     if s.isdigit():
         return f"ADR-{int(s)}"
+    ms = _NUM_SUFFIX.search(s)
+    if ms and ms.group(2):
+        return f"ADR-{int(ms.group(1))}{ms.group(2)}"
     m = _NUM.search(s)
     return f"ADR-{int(m.group(1))}" if m else None
 
@@ -178,7 +184,7 @@ def parse_file(path: Path, log_cb: callable[[str, str], None] | None = None) -> 
     # Remove HTML links just in case
     clean_body = re.sub(r'<a[^>]*>.*?</a>', '', clean_body, flags=re.IGNORECASE)
     
-    for m in re.finditer(r'\bADR-\d+\b', clean_body, re.IGNORECASE):
+    for m in re.finditer(r"(?<![A-Za-z0-9_-])(?:ADR|adr)-\d+(?:-[A-Z0-9]+)*\b", clean_body):
         adr.unlinked_refs.add(m.group(0))
 
     return adr
@@ -188,7 +194,14 @@ def parse_dir(
     root: Path,
     progress_cb: callable[[int, int, str], None] | None = None,
     log_cb: callable[[str, str], None] | None = None,
+    duplicates: dict[str, list[Path]] | None = None,
 ) -> dict[str, ADR]:
+    """Parse every ADR under ``root``.
+
+    Two documents resolving to one canonical id is a defect, never a silent
+    overwrite: the first keeps the key, every later one is recorded in
+    ``duplicates`` (id -> [all paths]) for the graph to report (ADR-3460).
+    """
     adrs: dict[str, ADR] = {}
     md_files = []
     for path in sorted(root.rglob("*.md")):
@@ -201,5 +214,11 @@ def parse_dir(
         if progress_cb:
             progress_cb(i, total, path.name)
         adr = parse_file(path, log_cb=log_cb)
+        if adr.id in adrs:
+            if duplicates is not None:
+                duplicates.setdefault(adr.id, [adrs[adr.id].path]).append(path)
+            if log_cb:
+                log_cb("warning", f"duplicate id {adr.id}: {path.name} and {adrs[adr.id].path.name}")
+            continue
         adrs[adr.id] = adr
     return adrs

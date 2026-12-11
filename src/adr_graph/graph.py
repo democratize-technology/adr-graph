@@ -6,12 +6,17 @@ intentional frontier (signal) or genuine rot (defect). `ok` fails only on rot.
 
 from __future__ import annotations
 
+import fnmatch
+import io
+import json
+import subprocess
+import tarfile
+import tempfile
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
-import fnmatch
 from pathlib import Path
 
-from .config import Policy, load_policy, sibling_root_ids
+from .config import Policy, load_policy, sibling_root_index
 from .parser import ADR, parse_dir
 
 
@@ -23,6 +28,9 @@ class Graph:
     inn: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     policy: Policy = field(default_factory=Policy)
     sibling_ids: frozenset[str] = frozenset()
+    sibling_index: dict[str, list[str]] = field(default_factory=dict)
+    missing_sibling_roots: list[str] = field(default_factory=list)
+    duplicate_ids: dict[str, list[Path]] = field(default_factory=dict)
     _cross_root: list[tuple[str, str]] = field(default_factory=list)
 
     @classmethod
@@ -31,10 +39,22 @@ class Graph:
         root: Path,
         progress_cb: callable[[int, int, str], None] | None = None,
         log_cb: callable[[str, str], None] | None = None,
-    ) -> "Graph":
-        adrs = parse_dir(root, progress_cb=progress_cb, log_cb=log_cb)
+        *,
+        sibling_base: Path | None = None,
+    ) -> Graph:
+        dups: dict[str, list[Path]] = {}
+        adrs = parse_dir(root, progress_cb=progress_cb, log_cb=log_cb, duplicates=dups)
         pol = load_policy(root)
-        g = cls(adrs=adrs, root=root, policy=pol, sibling_ids=sibling_root_ids(root, pol))
+        sib_index, sib_missing = sibling_root_index(root, pol, base_root=sibling_base)
+        g = cls(
+            adrs=adrs,
+            root=root,
+            policy=pol,
+            sibling_ids=frozenset(sib_index),
+            sibling_index=sib_index,
+            missing_sibling_roots=sib_missing,
+            duplicate_ids=dups,
+        )
         nodes = set(adrs)
         for nid, adr in adrs.items():
             refs = set(adr.body_refs)
@@ -78,7 +98,7 @@ class Graph:
                 discharged.append(row)
             else:
                 undischarged.append(row)
-        key = lambda r: self._k(r["adr"])  # noqa: E731
+        key = lambda r: self._k(r["adr"])
         return sorted(discharged, key=key), sorted(undischarged, key=key)
 
     def singletons(self) -> tuple[list[str], list[str]]:
@@ -232,7 +252,7 @@ class Graph:
                 alias_map[a] = nid
 
         dark = []
-        from .parser import canon, _FILENUM
+        from .parser import _FILENUM, canon
         for nid, adr in self.adrs.items():
             # Check raw_refs for any unresolved links
             for raw in adr.raw_refs:
@@ -308,7 +328,7 @@ class Graph:
                         
         return sorted(list(set(bleeds)))
 
-    def report(self) -> dict:
+    def _report_all(self) -> dict:
         n = len(self.adrs)
         edges = sum(len(v) for v in self.out.values())
         intentional, suspect = self.singletons()
@@ -354,6 +374,76 @@ class Graph:
                 "cross_root_refs": [{"from": s, "to": t} for s, t in self.cross_root_refs()],
             },
         }
+
+    # Defect classes that count as rot for `ok` (ADR-3460). Singletons join when
+    # the policy disallows them.
+    _ROT = (
+        "broken_dead_links", "reciprocity_breaks", "okf_violations", "dark_nodes",
+        "cross_repo_bleeds", "undischarged_scopes", "duplicate_id",
+        "sibling_root_missing",
+    )
+
+    def sibling_collisions(self) -> list[tuple[str, list[str]]]:
+        """Local ids that also exist in a declared sibling root. A signal, not
+        a defect: id bands are per repository (ADR-3452), so sharing a number
+        with a sibling is normal; ADR-3507 is satisfied by prefixing cross-repo
+        references, and an unprefixed reference always means this corpus."""
+        return sorted((nid, self.sibling_index[nid]) for nid in self.adrs if nid in self.sibling_index)
+
+    def _defects_at_ref(self, ref: str) -> dict:
+        """Defects of this root as it was at a git ref, built from `git archive`."""
+        top = subprocess.run(
+            ["git", "-C", str(self.root), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        rel = self.root.resolve().relative_to(Path(top).resolve())
+        archive_cmd = ["git", "-C", top, "archive", ref]
+        if str(rel) != ".":
+            archive_cmd.extend(["--", str(rel)])
+        data = subprocess.run(
+            archive_cmd,
+            capture_output=True, check=True,
+        ).stdout
+        with tempfile.TemporaryDirectory() as td:
+            with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+                tf.extractall(td, filter="data")
+            snap_root = Path(td) if str(rel) == "." else (Path(td) / rel)
+            return Graph.build(snap_root, sibling_base=self.root)._report_with_new_classes()["defects"]
+
+    def _report_with_new_classes(self) -> dict:
+        rep = self._report_all()
+        d = rep["defects"]
+        d["duplicate_id"] = [
+            {"id": k, "paths": [str(p) for p in v]} for k, v in sorted(self.duplicate_ids.items())
+        ]
+        d["sibling_root_missing"] = list(self.missing_sibling_roots)
+        rep["signals"]["shared_ids_with_sibling_roots"] = [
+            {"id": n, "paths": paths} for n, paths in self.sibling_collisions()
+        ]
+        return rep
+
+    def report(self, baseline: str | None = None) -> dict:
+        """Topology report. With ``baseline`` (a git ref), every defect is split
+        into ``new_since`` and ``pre_existing`` and ``ok`` is computed on
+        ``new_since`` alone — a control that is red forever is not installed
+        (ADR-9970). Without a baseline everything is new."""
+        rep = self._report_with_new_classes()
+        d = rep["defects"]
+        base = self._defects_at_ref(baseline) if baseline else {}
+        key = lambda x: json.dumps(x, sort_keys=True, default=str)
+        new_since: dict[str, list] = {}
+        pre_existing: dict[str, list] = {}
+        for k, v in d.items():
+            seen = {key(x) for x in base.get(k, [])}
+            new_since[k] = [x for x in v if key(x) not in seen]
+            pre_existing[k] = [x for x in v if key(x) in seen]
+        rep["new_since"] = new_since
+        rep["pre_existing"] = pre_existing
+        rep["meta"]["baseline"] = baseline
+        rep["ok"] = not any(new_since.get(k) for k in self._ROT) and (
+            not self.policy.disallow_singletons or not new_since.get("orphan_suspects")
+        )
+        return rep
 
     def list_adrs(self, status: str = "", tag: str = "", limit: int = 100, offset: int = 0) -> list[ADR]:
         res = list(self.adrs.values())
