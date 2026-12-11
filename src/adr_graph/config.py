@@ -16,6 +16,7 @@ from typing import Any
 import yaml
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+
 class ADRSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="", env_file=".env", env_file_encoding="utf-8", extra="ignore")
     
@@ -58,7 +59,7 @@ DEFAULT_DISALLOW_SINGLETONS = True
 SEED_STATUSES = DEFAULT_SEED_STATUSES
 SEED_TAGS = DEFAULT_SEED_TAGS
 
-_FM_SPLIT = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.S)
+_FM_SPLIT = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -172,6 +173,33 @@ def sibling_root_ids(root: Path, policy: Policy) -> frozenset[str]:
             if m:
                 found.add(f"ADR-{int(m.group(1))}")
     return frozenset(found)
+
+
+def sibling_root_index(
+    root: Path,
+    policy: Policy,
+    *,
+    base_root: Path | None = None,
+) -> tuple[dict[str, list[str]], list[str]]:
+    """Canonical ids in the declared sibling roots, with their paths, and the
+    declared roots that do not exist. A missing root is a defect (ADR-3460):
+    a policy naming a root that is not there is the silent-fallback failure the
+    policy node itself warns about."""
+    anchor = base_root or root
+    found: dict[str, list[str]] = {}
+    missing: list[str] = []
+    for spec in policy.sibling_roots:
+        p = Path(spec).expanduser()
+        if not p.is_absolute():
+            p = (anchor / spec).resolve()
+        if not p.is_dir():
+            missing.append(str(spec))
+            continue
+        for f in p.glob("*.md"):
+            m = re.match(r"0*(\d+)", f.name)
+            if m:
+                found.setdefault(f"ADR-{int(m.group(1))}", []).append(str(f))
+    return found, missing
 
 
 def resolve_root(explicit: str | None = None) -> Path:

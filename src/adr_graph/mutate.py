@@ -6,6 +6,7 @@ sides of the edge, so a reciprocity break can never be introduced by the tool.
 
 from __future__ import annotations
 
+import difflib
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ from .parser import _FILENUM, canon, parse_dir
 from .config import get_ctx_callbacks
 
 _FM_PREFIX = "---\n"
+_PREFIXED_CROSS_REF = re.compile(r"\b([A-Za-z0-9_]+-(?:ADR|adr)-\d+(?:-[A-Z0-9]+)*)\b")
 
 
 def _load(path: Path) -> tuple[dict, str]:
@@ -31,9 +33,24 @@ def _load(path: Path) -> tuple[dict, str]:
     return {}, text
 
 
-def _write(path: Path, meta: dict, body: str) -> None:
+def _render_doc(meta: dict, body: str) -> str:
     fm = yaml.safe_dump(meta, sort_keys=False, default_flow_style=False, allow_unicode=True).strip()
-    path.write_text(f"---\n{fm}\n---\n\n{body.lstrip()}", encoding="utf-8")
+    return f"---\n{fm}\n---\n\n{body.lstrip()}"
+
+
+def _unified_diff(path: Path, old_text: str, new_text: str) -> str:
+    return "".join(
+        difflib.unified_diff(
+            old_text.splitlines(keepends=True),
+            new_text.splitlines(keepends=True),
+            fromfile=f"a/{path.name}",
+            tofile=f"b/{path.name}",
+        )
+    )
+
+
+def _write(path: Path, meta: dict, body: str) -> None:
+    path.write_text(_render_doc(meta, body), encoding="utf-8")
 
 
 def _append_unique(meta: dict, key: str, value: str) -> bool:
@@ -419,111 +436,171 @@ async def migrate_okf(root: Path, dry_run: bool = True, ctx: Any = None) -> dict
 
 
 async def remediate_dark_nodes(root: Path, dry_run: bool = True, ctx: Any = None) -> dict[str, Any]:
-    """Find plain-text ADR references or malformed wikilinks and convert them to valid wikilinks."""
+    """Find plain-text ADR references or malformed wikilinks and convert them to valid wikilinks.
+
+    Per ADR-3460 (3460-NOROT): never writes a wikilink whose target is absent
+    from this corpus; cross-root and unresolved mentions stay prose and are
+    reported in ``skipped_unresolved``; unified diffs are returned in ``diffs``.
+    """
     from .graph import Graph
     progress_cb, log_cb = get_ctx_callbacks(ctx)
     g = Graph.build(root, progress_cb=progress_cb, log_cb=log_cb)
     dark = g.dark_nodes()
-    
-    by_adr = {}
+
+    by_adr: dict[str, list[tuple[str, str]]] = {}
     for nid, raw, intended in dark:
-        if nid not in by_adr:
-            by_adr[nid] = []
-        by_adr[nid].append((raw, intended))
-        
-    changes = []
-    
+        by_adr.setdefault(nid, []).append((raw, intended))
+
+    changes: list[str] = []
+    skipped_unresolved: list[dict[str, str]] = []
+    diffs: dict[str, str] = {}
+
+    for nid, adr in sorted(g.adrs.items()):
+        _, raw_body = _load(adr.path)
+        for pref in sorted(set(_PREFIXED_CROSS_REF.findall(raw_body))):
+            skipped_unresolved.append(
+                {"adr": nid, "raw_ref": pref, "intended_id": canon(pref) or "unresolved", "reason": "cross_root"}
+            )
+
     total = len(by_adr)
-    for i, (nid, issues) in enumerate(by_adr.items()):
+    for i, (nid, issues) in enumerate(sorted(by_adr.items())):
         if ctx:
             await ctx.report_progress(i, total)
         if nid not in g.adrs:
             continue
         path = g.adrs[nid].path
+        orig_text = path.read_text(encoding="utf-8", errors="replace")
         meta, body = _load(path)
-        
+
         file_changed = False
-        
+
         for raw, intended in issues:
             if intended != "unresolved" and intended in g.adrs:
                 target_adr = g.adrs[intended]
                 correct_wiki = f"[[{target_adr.path.stem}|{target_adr.id}]]"
-                
-                # If it's already a wikilink but malformed (ghost node), replace it directly
+
                 if f"[[{raw}]]" in body:
                     body = body.replace(f"[[{raw}]]", correct_wiki)
                     file_changed = True
                 else:
-                    # It's likely a plain text mention
-                    pattern = r'\b' + re.escape(raw) + r'\b'
+                    pattern = r"(?<![A-Za-z0-9_-])" + re.escape(raw) + r"(?![-A-Za-z0-9_])"
                     new_body = re.sub(pattern, correct_wiki, body)
                     if new_body != body:
                         body = new_body
                         file_changed = True
-                        
+            else:
+                cid = canon(raw)
+                reason = "cross_root" if (cid and cid in g.sibling_ids) else "unresolved"
+                skipped_unresolved.append(
+                    {"adr": nid, "raw_ref": raw, "intended_id": cid or intended, "reason": reason}
+                )
+
         if file_changed:
+            new_text = _render_doc(meta, body)
+            diff_text = _unified_diff(path, orig_text, new_text)
+            if diff_text:
+                diffs[path.name] = diff_text
             msg = f"Fixed dark nodes in {nid}"
             changes.append(msg)
             if ctx:
                 await ctx.info(msg)
             if not dry_run:
-                _write(path, meta, body)
-                
+                path.write_text(new_text, encoding="utf-8")
+
     if ctx:
         await ctx.report_progress(total, total)
 
-    return {"ok": True, "dry_run": dry_run, "changes": changes, "remediated_count": len(changes)}
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "changes": changes,
+        "remediated_count": len(changes),
+        "skipped_unresolved": skipped_unresolved,
+        "diffs": diffs,
+    }
 
 
 async def remediate_drift(root: Path, dry_run: bool = True, ctx: Any = None) -> dict[str, Any]:
     """Find nodes where frontmatter typed edges exist but are missing from body links (drift),
-    and append them to the body as wikilinks."""
+    and append them to the body as wikilinks.
+
+    Per ADR-3460 (3460-NOROT): never writes a wikilink whose target is absent
+    from this corpus; unresolved/cross-root targets are reported in
+    ``skipped_unresolved`` and unified diffs are returned in ``diffs``.
+    """
     from .graph import Graph
     progress_cb, log_cb = get_ctx_callbacks(ctx)
     g = Graph.build(root, progress_cb=progress_cb, log_cb=log_cb)
     drifts = g.drift()
-    
-    changes = []
-    
+
+    changes: list[str] = []
+    skipped_unresolved: list[dict[str, str]] = []
+    diffs: dict[str, str] = {}
+
+    for nid, adr in sorted(g.adrs.items()):
+        fm_all: set[str] = set()
+        for key in ("supersedes", "superseded_by", "related"):
+            fm_all.update(adr.fm.get(key, []))
+        for c in sorted(fm_all - set(g.adrs) - {nid}):
+            reason = "cross_root" if c in g.sibling_ids else "unresolved"
+            skipped_unresolved.append({"adr": nid, "target": c, "reason": reason})
+
     total = len(drifts)
     for i, (nid, only_fm, only_body) in enumerate(drifts):
         if ctx:
             await ctx.report_progress(i, total)
         if not only_fm:
             continue
-            
+
         if nid not in g.adrs:
             continue
         path = g.adrs[nid].path
+        orig_text = path.read_text(encoding="utf-8", errors="replace")
         meta, body = _load(path)
-        
-        added_links = []
+
+        added_links: list[str] = []
         for c in only_fm:
-            target_id = g.adrs[c].id if c in g.adrs else c
             if c in g.adrs:
+                target_id = g.adrs[c].id
                 stem = g.adrs[c].path.stem
                 added_links.append(f"- [[{stem}|{target_id}]]")
             else:
-                added_links.append(f"- [[{target_id}]]")
-        
+                reason = "cross_root" if c in g.sibling_ids else "unresolved"
+                skipped_unresolved.append({"adr": nid, "target": c, "reason": reason})
+
+        if not added_links:
+            continue
+
         if "## References" in body:
             append_str = "\n" + "\n".join(added_links) + "\n"
         elif "## Related" in body:
             append_str = "\n" + "\n".join(added_links) + "\n"
         else:
             append_str = "\n\n## References\n\n" + "\n".join(added_links) + "\n"
-            
-        msg = f"Fixed drift in {nid}: added {len(only_fm)} missing body links"
+
+        new_text = _render_doc(meta, body + append_str)
+        diff_text = _unified_diff(path, orig_text, new_text)
+        if diff_text:
+            diffs[path.name] = diff_text
+
+        msg = f"Fixed drift in {nid}: added {len(added_links)} missing body links"
         changes.append(msg)
         if ctx:
             await ctx.info(msg)
         if not dry_run:
-            _write(path, meta, body + append_str)
-            
+            path.write_text(new_text, encoding="utf-8")
+
     if ctx:
         await ctx.report_progress(total, total)
 
-    return {"ok": True, "dry_run": dry_run, "changes": changes, "remediated_count": len(changes)}
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "changes": changes,
+        "remediated_count": len(changes),
+        "skipped_unresolved": skipped_unresolved,
+        "diffs": diffs,
+    }
 
 async def remediate_dead_links(root: Path, dry_run: bool = True, ctx: Any = None) -> dict[str, Any]:
     """Find and remove references to non-existent ADRs from both frontmatter and body."""

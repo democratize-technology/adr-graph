@@ -952,6 +952,19 @@ def format_mutation(res: dict[str, Any], title: str, description: str) -> ToolRe
         md += "**Proposals Details:**\n"
         for p in proposals:
             md += f"- **[{p['adr']}](adr://{p['adr']})**: Add `related` links to {p['add_to_related']}\n"
+
+    skipped = res.get("skipped_unresolved") or []
+    if skipped:
+        md += "\n**Skipped Unresolved / Cross-Root References:**\n"
+        for s in skipped:
+            ref_val = s.get("raw_ref") or s.get("target") or ""
+            md += f"- `{s['adr']}`: `{ref_val}` ({s['reason']})\n"
+
+    diffs = res.get("diffs") or {}
+    if diffs:
+        md += "\n**Unified Diffs:**\n"
+        for fname, dtext in diffs.items():
+            md += f"\n```diff\n{dtext.rstrip()}\n```\n"
             
     nav = [
         {"label": "Run Graph Validation", "uri": "mcp://adr-graph/validate", "description": "Validate the graph to verify changes"},
