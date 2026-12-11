@@ -151,28 +151,8 @@ def _as_paths(val: Any) -> tuple[str, ...]:
 
 
 def sibling_root_ids(root: Path, policy: Policy) -> frozenset[str]:
-    """Canonical ADR ids present in the declared sibling roots.
-
-    Used to disposition a reference that does not resolve in THIS root: if it
-    resolves in a declared sibling, it is a cross-root coverage edge (signal),
-    not a dangling reference (defect).
-    """
-    if not policy.sibling_roots:
-        return frozenset()
-    found: set[str] = set()
-    for spec in policy.sibling_roots:
-        p = Path(spec).expanduser()
-        if not p.is_absolute():
-            p = (root / spec).resolve()
-        try:
-            entries = list(p.glob("*.md"))
-        except OSError:
-            continue
-        for f in entries:
-            m = re.match(r"0*(\d+)", f.name)
-            if m:
-                found.add(f"ADR-{int(m.group(1))}")
-    return frozenset(found)
+    """Canonical ADR ids present in the declared sibling roots."""
+    return frozenset(sibling_root_index(root, policy)[0])
 
 
 def sibling_root_index(
@@ -181,24 +161,38 @@ def sibling_root_index(
     *,
     base_root: Path | None = None,
 ) -> tuple[dict[str, list[str]], list[str]]:
-    """Canonical ids in the declared sibling roots, with their paths, and the
-    declared roots that do not exist. A missing root is a defect (ADR-3460):
-    a policy naming a root that is not there is the silent-fallback failure the
-    policy node itself warns about."""
-    anchor = base_root or root
+    """Canonical ids in the declared sibling roots, with workspace-relative paths,
+    and declared roots that do not exist or escape the workspace ceiling (ADR-3460).
+
+    Rejects home-directory ``~`` expansion, absolute paths, and paths escaping
+    more than 3 levels above ``base_root or root`` (CWE-22 / CWE-200).
+    """
+    from .parser import parse_dir
+
+    anchor = (base_root or root).resolve()
+    ceiling_depth = min(3, len(anchor.parents) - 1) if anchor.parents else 0
+    ceiling = anchor.parents[ceiling_depth] if ceiling_depth > 0 else anchor
+
     found: dict[str, list[str]] = {}
     missing: list[str] = []
     for spec in policy.sibling_roots:
-        p = Path(spec).expanduser()
-        if not p.is_absolute():
-            p = (anchor / spec).resolve()
-        if not p.is_dir():
-            missing.append(str(spec))
+        raw_spec = str(spec).strip()
+        if not raw_spec or raw_spec.startswith("~") or Path(raw_spec).is_absolute():
+            missing.append(raw_spec or str(spec))
             continue
-        for f in p.glob("*.md"):
-            m = re.match(r"0*(\d+)", f.name)
-            if m:
-                found.setdefault(f"ADR-{int(m.group(1))}", []).append(str(f))
+        p = (anchor / raw_spec).resolve()
+        if not p.is_relative_to(ceiling) or not p.is_dir():
+            missing.append(raw_spec)
+            continue
+        sib_adrs = parse_dir(p)
+        for nid, adr in sorted(sib_adrs.items()):
+            if adr.type.lower() == "policy":
+                continue
+            try:
+                rel_path = adr.path.resolve().relative_to(ceiling).as_posix()
+            except ValueError:
+                rel_path = adr.path.name
+            found.setdefault(nid, []).append(rel_path)
     return found, missing
 
 

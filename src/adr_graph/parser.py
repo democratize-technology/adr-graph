@@ -15,6 +15,7 @@ And intent markers that turn "incomplete" into "intentional":
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -23,8 +24,10 @@ import yaml
 
 _NUM = re.compile(r"ADR-0*(\d+)", re.IGNORECASE)
 # A suffixed id (ADR-9906-READINESS) is a distinct document, never the bare number.
-# Suffix tokens are upper-case so lower-case slugs (ADR-3521-kms-...) still mean ADR-3521.
-_NUM_SUFFIX = re.compile(r"ADR-0*(\d+)((?:-[A-Z0-9]+)+)?")
+# Suffix tokens must span to a non-identifier boundary so lower-case slugs
+# (ADR-3521-2fa-auth, ADR-3521-KMS-key) still normalise to ADR-3521.
+_NUM_SUFFIX = re.compile(r"(?:ADR|adr)-0*(\d+)((?:-[A-Z0-9]+)+)(?![A-Za-z0-9_-])")
+_EXPLICIT_ID = re.compile(r"^(?:ADR|adr)-0*(\d+)(-[A-Za-z0-9_-]+)?$")
 _FILENUM = re.compile(r"^0*(\d+)\b")
 _WIKI = re.compile(r"\[\[([^\[\]]+)\]\]")
 _MDLINK = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
@@ -32,7 +35,7 @@ _FM_SPLIT = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
 
 
 def canon(text: object) -> str | None:
-    """Normalise any reference to a canonical 'ADR-<int>' id (drops zero padding)."""
+    """Normalise any reference to a canonical 'ADR-<int>' (or suffixed) id."""
     if text is None:
         return None
     s = str(text).strip()
@@ -43,6 +46,22 @@ def canon(text: object) -> str | None:
         return f"ADR-{int(ms.group(1))}{ms.group(2)}"
     m = _NUM.search(s)
     return f"ADR-{int(m.group(1))}" if m else None
+
+
+def _canon_explicit_id(val: object) -> str | None:
+    """Preserve explicit frontmatter ``id:`` suffixes verbatim (ADR-3460 3460-IDS)."""
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return f"ADR-{int(s)}"
+    m = _EXPLICIT_ID.match(s)
+    if m:
+        suffix = m.group(2) or ""
+        return f"ADR-{int(m.group(1))}{suffix}"
+    return canon(s)
 
 
 def _canon_from_href(href: str) -> tuple[str | None, bool]:
@@ -97,8 +116,8 @@ def _fm_refs(val: object) -> list[tuple[str, bool]]:
     return out
 
 
-def parse_file(path: Path, log_cb: callable[[str, str], None] | None = None) -> ADR:
-    text = path.read_text(encoding="utf-8", errors="replace")
+def parse_file(path: Path, log_cb: Callable[[str, str], None] | None = None) -> ADR:
+    text = path.read_text(encoding="utf-8")
     meta: dict = {}
     m = _FM_SPLIT.match(text)
     body = text
@@ -115,11 +134,11 @@ def parse_file(path: Path, log_cb: callable[[str, str], None] | None = None) -> 
     if not isinstance(meta, dict):
         meta = {}
 
-    nid = canon(meta.get("id"))
+    nid = _canon_explicit_id(meta.get("id"))
     fnum = _FILENUM.match(path.name)
     if not nid and fnum:
         nid = f"ADR-{int(fnum.group(1))}"
-    nid = nid or path.stem
+    nid = nid or canon(path.stem) or path.stem
     num = int(nid.split("-")[1]) if nid.startswith("ADR-") and nid.split("-")[1].isdigit() else -1
 
     adr = ADR(id=nid, num=num, path=path)
@@ -192,8 +211,8 @@ def parse_file(path: Path, log_cb: callable[[str, str], None] | None = None) -> 
 
 def parse_dir(
     root: Path,
-    progress_cb: callable[[int, int, str], None] | None = None,
-    log_cb: callable[[str, str], None] | None = None,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+    log_cb: Callable[[str, str], None] | None = None,
     duplicates: dict[str, list[Path]] | None = None,
 ) -> dict[str, ADR]:
     """Parse every ADR under ``root``.

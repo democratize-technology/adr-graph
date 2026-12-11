@@ -17,25 +17,102 @@ from .parser import _FILENUM, canon, parse_dir
 from .config import get_ctx_callbacks
 
 _FM_PREFIX = "---\n"
-_PREFIXED_CROSS_REF = re.compile(r"\b([A-Za-z0-9_]+-(?:ADR|adr)-\d+(?:-[A-Z0-9]+)*)\b")
+_PREFIXED_CROSS_REF = re.compile(
+    r"(?<![A-Za-z0-9_-])([A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*-(?:ADR|adr)-\d+(?:-[A-Z0-9]+)*)(?![A-Za-z0-9_-])"
+)
+_CODE_SPANS_RE = re.compile(r"```[\s\S]*?```|`[^`\n]+`")
+_PROTECTED_SPANS_RE = re.compile(
+    r"```[\s\S]*?```"
+    r"|`[^`\n]+`"
+    r"|\[\[[^\[\]]+\]\]"
+    r"|\[[^\]]*\]\([^)]+\)"
+    r"|<a\b[^>]*>[\s\S]*?</a>"
+    r"|https?://\S+"
+    r"|(?:\w[\w.-]*/)+[\w.-]+"
+    r"|\b[\w.-]+\.(?:md|py|ya?ml|json|toml|tf|sh)\b"
+    r"|(?m:^#+\s+.*$)"
+)
+
+
+def _split_raw_frontmatter(text: str) -> tuple[str | None, str]:
+    """Return ``(raw_frontmatter_with_delimiters, body)`` without re-serializing YAML."""
+    if not text.startswith(_FM_PREFIX):
+        return None, text
+    end = text.find("\n---", len(_FM_PREFIX))
+    if end == -1:
+        raise ValueError("Unclosed YAML frontmatter delimiter")
+    raw_yaml = text[len(_FM_PREFIX) : end]
+    parsed = yaml.safe_load(raw_yaml)
+    if parsed is not None and not isinstance(parsed, dict):
+        raise ValueError("YAML frontmatter must parse to a mapping")
+    close_end = end + 4
+    if close_end < len(text) and text[close_end] == "\n":
+        close_end += 1
+    return text[:close_end], text[close_end:]
 
 
 def _load(path: Path) -> tuple[dict, str]:
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text = path.read_text(encoding="utf-8")
     if text.startswith(_FM_PREFIX):
         end = text.find("\n---", len(_FM_PREFIX))
-        if end != -1:
-            meta = yaml.safe_load(text[len(_FM_PREFIX):end]) or {}
-            body = text[end + 4:]
-            if body.startswith("\n"):
-                body = body[1:]
-            return (meta if isinstance(meta, dict) else {}), body
+        if end == -1:
+            raise ValueError(f"Unclosed YAML frontmatter in {path}")
+        meta = yaml.safe_load(text[len(_FM_PREFIX) : end]) or {}
+        if not isinstance(meta, dict):
+            raise ValueError(f"YAML frontmatter in {path} is not a mapping")
+        body = text[end + 4 :]
+        if body.startswith("\n"):
+            body = body[1:]
+        return meta, body
     return {}, text
 
 
 def _render_doc(meta: dict, body: str) -> str:
     fm = yaml.safe_dump(meta, sort_keys=False, default_flow_style=False, allow_unicode=True).strip()
+    reparsed = yaml.safe_load(fm) or {}
+    if reparsed != meta:
+        raise ValueError("YAML frontmatter failed round-trip verification")
     return f"---\n{fm}\n---\n\n{body.lstrip()}"
+
+
+def _reassemble_preserving_frontmatter(raw_fm: str | None, meta: dict, body: str) -> str:
+    if raw_fm is None:
+        return _render_doc(meta, body)
+    sep = "" if raw_fm.endswith("\n\n") or body.startswith("\n") else "\n"
+    return f"{raw_fm}{sep}{body.lstrip()}" if not body.startswith("\n") else f"{raw_fm}{body}"
+
+
+def _replace_outside_spans(
+    text: str,
+    protected_re: re.Pattern[str],
+    target_re: re.Pattern[str],
+    replacement: str,
+) -> str:
+    out: list[str] = []
+    pos = 0
+    for match in protected_re.finditer(text):
+        if match.start() > pos:
+            out.append(target_re.sub(replacement, text[pos : match.start()]))
+        out.append(match.group(0))
+        pos = match.end()
+    if pos < len(text):
+        out.append(target_re.sub(replacement, text[pos:]))
+    return "".join(out)
+
+
+def _insert_into_references_section(body: str, added_links: list[str]) -> str:
+    block = "\n".join(added_links)
+    for heading in ("## References", "## Related"):
+        m = re.search(rf"(?m)^{re.escape(heading)}\s*$", body)
+        if m:
+            next_h = re.search(r"(?m)^##\s+", body[m.end() :])
+            if next_h:
+                insert_at = m.end() + next_h.start()
+                prefix = body[:insert_at].rstrip("\n")
+                suffix = body[insert_at:]
+                return f"{prefix}\n{block}\n\n{suffix}"
+            return f"{body.rstrip()}\n{block}\n"
+    return f"{body.rstrip()}\n\n## References\n\n{block}\n"
 
 
 def _unified_diff(path: Path, old_text: str, new_text: str) -> str:
@@ -469,8 +546,9 @@ async def remediate_dark_nodes(root: Path, dry_run: bool = True, ctx: Any = None
         if nid not in g.adrs:
             continue
         path = g.adrs[nid].path
-        orig_text = path.read_text(encoding="utf-8", errors="replace")
-        meta, body = _load(path)
+        orig_text = path.read_text(encoding="utf-8")
+        raw_fm, body = _split_raw_frontmatter(orig_text)
+        meta, _ = _load(path)
 
         file_changed = False
 
@@ -479,15 +557,18 @@ async def remediate_dark_nodes(root: Path, dry_run: bool = True, ctx: Any = None
                 target_adr = g.adrs[intended]
                 correct_wiki = f"[[{target_adr.path.stem}|{target_adr.id}]]"
 
-                if f"[[{raw}]]" in body:
-                    body = body.replace(f"[[{raw}]]", correct_wiki)
-                    file_changed = True
-                else:
-                    pattern = r"(?<![A-Za-z0-9_-])" + re.escape(raw) + r"(?![-A-Za-z0-9_])"
-                    new_body = re.sub(pattern, correct_wiki, body)
-                    if new_body != body:
-                        body = new_body
+                if raw != f"{target_adr.path.stem}|{target_adr.id}" and f"[[{raw}]]" in body:
+                    malformed_re = re.compile(re.escape(f"[[{raw}]]"))
+                    updated_wiki = _replace_outside_spans(body, _CODE_SPANS_RE, malformed_re, correct_wiki)
+                    if updated_wiki != body:
+                        body = updated_wiki
                         file_changed = True
+
+                prose_re = re.compile(r"(?<![A-Za-z0-9_/-])" + re.escape(raw) + r"(?![-A-Za-z0-9_./])")
+                updated_prose = _replace_outside_spans(body, _PROTECTED_SPANS_RE, prose_re, correct_wiki)
+                if updated_prose != body:
+                    body = updated_prose
+                    file_changed = True
             else:
                 cid = canon(raw)
                 reason = "cross_root" if (cid and cid in g.sibling_ids) else "unresolved"
@@ -496,7 +577,7 @@ async def remediate_dark_nodes(root: Path, dry_run: bool = True, ctx: Any = None
                 )
 
         if file_changed:
-            new_text = _render_doc(meta, body)
+            new_text = _reassemble_preserving_frontmatter(raw_fm, meta, body)
             diff_text = _unified_diff(path, orig_text, new_text)
             if diff_text:
                 diffs[path.name] = diff_text
@@ -540,23 +621,22 @@ async def remediate_drift(root: Path, dry_run: bool = True, ctx: Any = None) -> 
     for nid, adr in sorted(g.adrs.items()):
         fm_all: set[str] = set()
         for key in ("supersedes", "superseded_by", "related"):
-            fm_all.update(adr.fm.get(key, []))
+            fm_all.update(adr.fm.get(key) or [])
         for c in sorted(fm_all - set(g.adrs) - {nid}):
             reason = "cross_root" if c in g.sibling_ids else "unresolved"
             skipped_unresolved.append({"adr": nid, "target": c, "reason": reason})
 
     total = len(drifts)
-    for i, (nid, only_fm, only_body) in enumerate(drifts):
+    for i, (nid, only_fm, _only_body) in enumerate(drifts):
         if ctx:
             await ctx.report_progress(i, total)
-        if not only_fm:
+        if not only_fm or nid not in g.adrs:
             continue
 
-        if nid not in g.adrs:
-            continue
         path = g.adrs[nid].path
-        orig_text = path.read_text(encoding="utf-8", errors="replace")
-        meta, body = _load(path)
+        orig_text = path.read_text(encoding="utf-8")
+        raw_fm, body = _split_raw_frontmatter(orig_text)
+        meta, _ = _load(path)
 
         added_links: list[str] = []
         for c in only_fm:
@@ -564,21 +644,12 @@ async def remediate_drift(root: Path, dry_run: bool = True, ctx: Any = None) -> 
                 target_id = g.adrs[c].id
                 stem = g.adrs[c].path.stem
                 added_links.append(f"- [[{stem}|{target_id}]]")
-            else:
-                reason = "cross_root" if c in g.sibling_ids else "unresolved"
-                skipped_unresolved.append({"adr": nid, "target": c, "reason": reason})
 
         if not added_links:
             continue
 
-        if "## References" in body:
-            append_str = "\n" + "\n".join(added_links) + "\n"
-        elif "## Related" in body:
-            append_str = "\n" + "\n".join(added_links) + "\n"
-        else:
-            append_str = "\n\n## References\n\n" + "\n".join(added_links) + "\n"
-
-        new_text = _render_doc(meta, body + append_str)
+        new_body = _insert_into_references_section(body, added_links)
+        new_text = _reassemble_preserving_frontmatter(raw_fm, meta, new_body)
         diff_text = _unified_diff(path, orig_text, new_text)
         if diff_text:
             diffs[path.name] = diff_text

@@ -113,19 +113,32 @@ def _cli(argv: list[str]) -> int:
             rest.pop(idx + 1)
         rest.pop(idx)
 
-    baseline_arg = None
+    baseline_arg: str | None = None
+    eq_baselines = [a for a in rest if a.startswith("--baseline=")]
+    if eq_baselines:
+        val = eq_baselines[-1].split("=", 1)[1].strip()
+        if not val or val.startswith("-"):
+            sys.stderr.write("Error: --baseline requires a non-option git revision\n")
+            return 2
+        baseline_arg = val
+        rest = [a for a in rest if not a.startswith("--baseline=")]
     if "--baseline" in rest:
         idx = rest.index("--baseline")
-        if idx + 1 < len(rest):
-            baseline_arg = rest[idx + 1]
-            rest.pop(idx + 1)
-        rest.pop(idx)
+        if idx + 1 >= len(rest) or not rest[idx + 1].strip() or rest[idx + 1].startswith("-"):
+            sys.stderr.write("Error: --baseline requires a non-option git revision\n")
+            return 2
+        baseline_arg = rest[idx + 1].strip()
+        del rest[idx : idx + 2]
 
     force = "--force" in rest
     rest = [a for a in rest if a != "--force"]
 
     if cmd == "validate":
-        rep = Graph.build(resolve_root(rest[0] if rest else None)).report(baseline=baseline_arg)
+        try:
+            rep = Graph.build(resolve_root(rest[0] if rest else None)).report(baseline=baseline_arg)
+        except ValueError as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 2
         _emit(rep)
         return 0 if rep["ok"] else 1
     if cmd == "singletons":
