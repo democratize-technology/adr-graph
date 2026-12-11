@@ -11,20 +11,40 @@ import prefab_ui.components as c
 from prefab_ui.actions.mcp import CallTool
 
 def format_validate(res: dict[str, Any]) -> ToolResult:
+    baseline = res["meta"].get("baseline")
+    active_defects = res.get("new_since", res["defects"]) if baseline else res["defects"]
+    pre_existing = res.get("pre_existing", {}) if baseline else {}
+    pre_count = sum(len(v) for v in pre_existing.values() if isinstance(v, list))
+
     status_emoji = "✅" if res["ok"] else "❌"
     md = f"### Status: {status_emoji} {'ADR Graph is clean' if res['ok'] else 'ADR Graph has defects'}\n\n"
-    
+
     md += "#### 📊 Summary Metrics\n"
     md += "| Metric | Value |\n| --- | --- |\n"
     md += f"| Total ADRs | {res['meta']['adrs']} |\n"
+    if "documents_on_disk" in res["meta"]:
+        md += f"| Documents on Disk | {res['meta']['documents_on_disk']} |\n"
     md += f"| Total Edges | {res['meta']['edges']} |\n"
     md += f"| Connected Nodes | {res['meta']['connected']} |\n"
     md += f"| Completeness % | {res['meta']['completeness_pct']}% |\n"
-    md += f"| Intentional Frontier | {res['meta']['intentional_frontier']} |\n\n"
-    
+    md += f"| Intentional Frontier | {res['meta']['intentional_frontier']} |\n"
+    if baseline:
+        md += f"| Baseline Ref | `{baseline}` |\n"
+        md += f"| Pre-existing Defects (isolated) | {pre_count} |\n"
+    md += "\n"
+
     if not res["ok"]:
-        md += "#### ⚠️ Defects Found\n"
-        defects = res["defects"]
+        heading = f"#### ⚠️ New Defects Since `{baseline}`\n" if baseline else "#### ⚠️ Defects Found\n"
+        md += heading
+        defects = active_defects
+        if defects.get("duplicate_id"):
+            md += "\n**Duplicate IDs:**\n"
+            for x in defects["duplicate_id"]:
+                md += f"- `{x['id']}` declared in: {', '.join(f'`{p}`' for p in x['paths'])}\n"
+        if defects.get("sibling_root_missing"):
+            md += "\n**Missing / Invalid Sibling Roots:**\n"
+            for x in defects["sibling_root_missing"]:
+                md += f"- `{x}`\n"
         if defects.get("broken_dead_links"):
             md += "\n**Broken Dead Links:**\n"
             for x in defects["broken_dead_links"]:
@@ -61,29 +81,48 @@ def format_validate(res: dict[str, Any]) -> ToolResult:
         md += "\n#### 🟢 Discharged Subject Scopes\n"
         for x in signals["discharged_scopes"]:
             md += f"- `{x['adr']}`: `{x['scope']}` discharged by `{x['discharged_by']}`\n"
-    if signals.get("intentional_singletons") or signals.get("planned_forward_refs"):
-        md += "\n#### 🟢 Signals (Intentional Incompleteness)\n"
+    if (
+        signals.get("intentional_singletons")
+        or signals.get("planned_forward_refs")
+        or signals.get("shared_ids_with_sibling_roots")
+    ):
+        md += "\n#### 🟢 Signals (Intentional Incompleteness & Per-Repo Bands)\n"
         if signals.get("intentional_singletons"):
             md += "**Intentional Singletons:** " + ", ".join(f"`{x}`" for x in signals["intentional_singletons"]) + "\n"
         if signals.get("planned_forward_refs"):
             md += "\n**Planned Forward References:**\n"
             for x in signals["planned_forward_refs"]:
                 md += f"- `{x['from']}` -> `{x['to']}` (Planned)\n"
-                
+        if signals.get("shared_ids_with_sibling_roots"):
+            md += (
+                f"\n**Shared IDs With Sibling Roots:** {len(signals['shared_ids_with_sibling_roots'])} per-repo band ID(s)\n"
+            )
+
     nav = [
         {"label": "List all ADRs", "uri": "mcp://adr-graph/list", "description": "View list of ADRs"},
         {"label": "Run OKF conformance", "uri": "mcp://adr-graph/okf_conformance", "description": "View OKF standards report"},
     ]
-    
+
     # UI Component Dashboard
-    broken_links = res["defects"].get("broken_dead_links", []) or []
-    rec_breaks = res["defects"].get("reciprocity_breaks", []) or []
-    okf_viols = res["defects"].get("okf_violations", []) or []
-    orphans = res["defects"].get("orphan_suspects", []) or []
-    dark_nodes = res["defects"].get("dark_nodes", []) or []
-    cross_bleeds = res["defects"].get("cross_repo_bleeds", []) or []
-    
-    total_defects = len(broken_links) + len(rec_breaks) + len(okf_viols) + len(orphans) + len(dark_nodes) + len(cross_bleeds)
+    broken_links = active_defects.get("broken_dead_links", []) or []
+    rec_breaks = active_defects.get("reciprocity_breaks", []) or []
+    okf_viols = active_defects.get("okf_violations", []) or []
+    orphans = active_defects.get("orphan_suspects", []) or []
+    dark_nodes = active_defects.get("dark_nodes", []) or []
+    cross_bleeds = active_defects.get("cross_repo_bleeds", []) or []
+    dup_ids = active_defects.get("duplicate_id", []) or []
+    missing_sibs = active_defects.get("sibling_root_missing", []) or []
+
+    total_defects = (
+        len(broken_links)
+        + len(rec_breaks)
+        + len(okf_viols)
+        + len(orphans)
+        + len(dark_nodes)
+        + len(cross_bleeds)
+        + len(dup_ids)
+        + len(missing_sibs)
+    )
     
     with PrefabApp(title="ADR Validation Dashboard") as app:
         with c.Column(gap=4, css_class="p-6"):
@@ -964,7 +1003,7 @@ def format_mutation(res: dict[str, Any], title: str, description: str) -> ToolRe
     if diffs:
         md += "\n**Unified Diffs:**\n"
         for fname, dtext in diffs.items():
-            md += f"\n```diff\n{dtext.rstrip()}\n```\n"
+            md += f"\n##### `{fname}`\n```diff\n{dtext.rstrip()}\n```\n"
             
     nav = [
         {"label": "Run Graph Validation", "uri": "mcp://adr-graph/validate", "description": "Validate the graph to verify changes"},

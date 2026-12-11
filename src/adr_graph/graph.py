@@ -9,15 +9,85 @@ from __future__ import annotations
 import fnmatch
 import io
 import json
+import os
+import re
 import subprocess
 import tarfile
 import tempfile
 from collections import defaultdict, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import Policy, load_policy, sibling_root_index
 from .parser import ADR, parse_dir
+
+_SAFE_GIT_REF = re.compile(r"^[A-Za-z0-9._/@~^{}-]+$")
+_GIT_ENV_SCRUB = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_COMMON_DIR",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_CONFIG",
+    }
+)
+_MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
+_MAX_ARCHIVE_MEMBERS = 10_000
+
+
+def _clean_git_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_SCRUB}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _validate_git_ref(ref: str) -> str:
+    if not isinstance(ref, str):
+        raise ValueError(f"Invalid baseline git ref: {ref!r}")
+    cleaned = ref.strip()
+    if (
+        not cleaned
+        or cleaned.startswith("-")
+        or any(ch.isspace() or ord(ch) < 32 for ch in cleaned)
+        or not _SAFE_GIT_REF.match(cleaned)
+    ):
+        raise ValueError(f"Invalid baseline git ref: {ref!r}")
+    return cleaned
+
+
+def _rel_posix(path: Path, root: Path) -> str:
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return path.name
+
+
+def _safe_extract_tar(data: bytes, dest: Path) -> None:
+    if len(data) > _MAX_ARCHIVE_BYTES:
+        raise ValueError(f"Baseline git archive exceeds {_MAX_ARCHIVE_BYTES} bytes")
+    state = {"bytes": 0, "count": 0}
+
+    def _member_filter(member: tarfile.TarInfo, dest_path: str) -> tarfile.TarInfo | None:
+        state["count"] += 1
+        if state["count"] > _MAX_ARCHIVE_MEMBERS:
+            raise ValueError(f"Baseline git archive exceeds {_MAX_ARCHIVE_MEMBERS} entries")
+        if member.issym() or member.islnk():
+            raise ValueError(f"Symlink/hardlink refused in baseline archive: {member.name}")
+        filtered = tarfile.data_filter(member, dest_path)
+        if filtered is None:
+            return None
+        state["bytes"] += max(0, filtered.size)
+        if state["bytes"] > _MAX_ARCHIVE_BYTES:
+            raise ValueError(f"Extracted baseline exceeds {_MAX_ARCHIVE_BYTES} bytes")
+        return filtered
+
+    with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+        tf.extractall(path=str(dest), filter=_member_filter)
 
 
 @dataclass
@@ -37,8 +107,8 @@ class Graph:
     def build(
         cls,
         root: Path,
-        progress_cb: callable[[int, int, str], None] | None = None,
-        log_cb: callable[[str, str], None] | None = None,
+        progress_cb: Callable[[int, int, str], None] | None = None,
+        log_cb: Callable[[str, str], None] | None = None,
         *,
         sibling_base: Path | None = None,
     ) -> Graph:
@@ -392,34 +462,85 @@ class Graph:
 
     def _defects_at_ref(self, ref: str) -> dict:
         """Defects of this root as it was at a git ref, built from `git archive`."""
-        top = subprocess.run(
-            ["git", "-C", str(self.root), "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, check=True,
-        ).stdout.strip()
+        cleaned_ref = _validate_git_ref(ref)
+        env = _clean_git_env()
+        try:
+            top = subprocess.run(
+                ["git", "-C", str(self.root), "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                check=True,
+                env=env,
+                timeout=15,
+            ).stdout.strip()
+            tree_oid = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    top,
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    "--end-of-options",
+                    f"{cleaned_ref}^{{tree}}",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+                env=env,
+                timeout=15,
+            ).stdout.strip()
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or "").strip() or f"exit status {exc.returncode}"
+            raise ValueError(f"Cannot resolve baseline git ref {cleaned_ref!r}: {detail}") from exc
+
         rel = self.root.resolve().relative_to(Path(top).resolve())
-        archive_cmd = ["git", "-C", top, "archive", ref]
         if str(rel) != ".":
-            archive_cmd.extend(["--", str(rel)])
-        data = subprocess.run(
-            archive_cmd,
-            capture_output=True, check=True,
-        ).stdout
+            exists = subprocess.run(
+                ["git", "-C", top, "cat-file", "-e", f"{tree_oid}:{rel.as_posix()}"],
+                capture_output=True,
+                env=env,
+                timeout=15,
+            )
+            if exists.returncode != 0:
+                return {}
+
+        archive_cmd = ["git", "-C", top, "archive", "--format=tar", tree_oid]
+        if str(rel) != ".":
+            archive_cmd.extend(["--", rel.as_posix()])
+        try:
+            data = subprocess.run(
+                archive_cmd,
+                capture_output=True,
+                check=True,
+                env=env,
+                timeout=30,
+            ).stdout
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
+            raise ValueError(f"Failed archiving baseline ref {cleaned_ref!r}: {detail}") from exc
+
         with tempfile.TemporaryDirectory() as td:
-            with tarfile.open(fileobj=io.BytesIO(data)) as tf:
-                tf.extractall(td, filter="data")
+            _safe_extract_tar(data, Path(td))
             snap_root = Path(td) if str(rel) == "." else (Path(td) / rel)
+            if not snap_root.is_dir():
+                return {}
             return Graph.build(snap_root, sibling_base=self.root)._report_with_new_classes()["defects"]
 
     def _report_with_new_classes(self) -> dict:
         rep = self._report_all()
         d = rep["defects"]
         d["duplicate_id"] = [
-            {"id": k, "paths": [str(p) for p in v]} for k, v in sorted(self.duplicate_ids.items())
+            {"id": k, "paths": sorted(_rel_posix(p, self.root) for p in v)}
+            for k, v in sorted(self.duplicate_ids.items())
         ]
         d["sibling_root_missing"] = list(self.missing_sibling_roots)
         rep["signals"]["shared_ids_with_sibling_roots"] = [
             {"id": n, "paths": paths} for n, paths in self.sibling_collisions()
         ]
+        rep["meta"]["documents_on_disk"] = len(self.adrs) + sum(
+            max(0, len(v) - 1) for v in self.duplicate_ids.values()
+        )
         return rep
 
     def report(self, baseline: str | None = None) -> dict:
@@ -429,7 +550,12 @@ class Graph:
         (ADR-9970). Without a baseline everything is new."""
         rep = self._report_with_new_classes()
         d = rep["defects"]
-        base = self._defects_at_ref(baseline) if baseline else {}
+        if baseline is not None:
+            cleaned_baseline = _validate_git_ref(baseline)
+            base = self._defects_at_ref(cleaned_baseline)
+        else:
+            cleaned_baseline = None
+            base = {}
         key = lambda x: json.dumps(x, sort_keys=True, default=str)
         new_since: dict[str, list] = {}
         pre_existing: dict[str, list] = {}
@@ -439,7 +565,7 @@ class Graph:
             pre_existing[k] = [x for x in v if key(x) in seen]
         rep["new_since"] = new_since
         rep["pre_existing"] = pre_existing
-        rep["meta"]["baseline"] = baseline
+        rep["meta"]["baseline"] = cleaned_baseline
         rep["ok"] = not any(new_since.get(k) for k in self._ROT) and (
             not self.policy.disallow_singletons or not new_since.get("orphan_suspects")
         )
