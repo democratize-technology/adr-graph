@@ -155,6 +155,13 @@ def sibling_root_ids(root: Path, policy: Policy) -> frozenset[str]:
     return frozenset(sibling_root_index(root, policy)[0])
 
 
+def _workspace_ceiling(anchor: Path) -> Path:
+    """Return the workspace ceiling (at most 3 levels above ``anchor``, never ``/`` unless ``anchor`` is ``/``)."""
+    resolved = anchor.resolve()
+    levels_up = min(3, max(0, len(resolved.parents) - 1))
+    return resolved.parents[levels_up - 1] if levels_up > 0 else resolved
+
+
 def sibling_root_index(
     root: Path,
     policy: Policy,
@@ -164,14 +171,14 @@ def sibling_root_index(
     """Canonical ids in the declared sibling roots, with workspace-relative paths,
     and declared roots that do not exist or escape the workspace ceiling (ADR-3460).
 
-    Rejects home-directory ``~`` expansion, absolute paths, and paths escaping
-    more than 3 levels above ``base_root or root`` (CWE-22 / CWE-200).
+    Rejects home-directory ``~`` expansion, absolute paths, paths escaping
+    more than 3 levels above ``base_root or root``, and file symlinks resolving
+    outside the workspace ceiling (CWE-22 / CWE-59 / CWE-200).
     """
     from .parser import parse_dir
 
     anchor = (base_root or root).resolve()
-    ceiling_depth = min(3, len(anchor.parents) - 1) if anchor.parents else 0
-    ceiling = anchor.parents[ceiling_depth] if ceiling_depth > 0 else anchor
+    ceiling = _workspace_ceiling(anchor)
 
     found: dict[str, list[str]] = {}
     missing: list[str] = []
@@ -189,9 +196,12 @@ def sibling_root_index(
             if adr.type.lower() == "policy":
                 continue
             try:
-                rel_path = adr.path.resolve().relative_to(ceiling).as_posix()
-            except ValueError:
-                rel_path = adr.path.name
+                resolved_adr = adr.path.resolve()
+                if not resolved_adr.is_relative_to(ceiling):
+                    continue
+                rel_path = resolved_adr.relative_to(ceiling).as_posix()
+            except (OSError, ValueError):
+                continue
             found.setdefault(nid, []).append(rel_path)
     return found, missing
 

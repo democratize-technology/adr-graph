@@ -148,15 +148,38 @@ def test_sibling_shared_id_and_suffixed_sibling_are_signals_without_host_path_le
 
 
 def test_sibling_missing_and_traversal_roots_are_defects(tmp_path: Path) -> None:
-    root = tmp_path / "ws" / "platform" / "docs" / "adr"
-    root.mkdir(parents=True)
+    from adr_graph.config import _workspace_ceiling
+
+    # Shallow/container anchor paths must never collapse ceiling to filesystem root '/'
+    assert _workspace_ceiling(Path("/adr")) != Path("/")
+    assert _workspace_ceiling(Path("/app/docs/adr")) != Path("/")
+    assert _workspace_ceiling(Path("/work/platform/docs/adr")) != Path("/")
+    deep_anchor = tmp_path / "outer" / "ws" / "platform" / "docs" / "adr"
+    deep_anchor.mkdir(parents=True)
+    assert _workspace_ceiling(deep_anchor) == (tmp_path / "outer" / "ws").resolve()
+
+    # Exact 3-vs-4 level boundary: 3 levels up (../../../allowed_sib) is inside ws;
+    # 4 levels up (../../../../escaped_four_up) is outside ws and MUST be rejected.
+    allowed_sib = tmp_path / "outer" / "ws" / "allowed_sib"
+    allowed_sib.mkdir(parents=True)
+    _write(allowed_sib, "0100-ok.md", "ADR-100")
+
+    escaped_four_up = tmp_path / "outer" / "escaped_four_up"
+    escaped_four_up.mkdir(parents=True)
+    _write(escaped_four_up, "0999-secret.md", "ADR-999")
+
+    # Escaped file symlink inside an allowed sibling directory must NOT be indexed
+    (allowed_sib / "0999-symlink.md").symlink_to(escaped_four_up / "0999-secret.md")
+
     _write(
-        root,
+        deep_anchor,
         "0000-policy.md",
         "ADR-0000",
         doc_type="policy",
         extra=(
             "sibling_roots:\n"
+            "  - ../../../allowed_sib\n"
+            "  - ../../../../escaped_four_up\n"
             "  - ../../does-not-exist/docs/adr\n"
             "  - ~/outside-home\n"
             "  - /etc\n"
@@ -164,8 +187,12 @@ def test_sibling_missing_and_traversal_roots_are_defects(tmp_path: Path) -> None
             "disallow_singletons: false\n"
         ),
     )
-    rep = Graph.build(root).report()
+    g = Graph.build(deep_anchor)
+    assert "ADR-100" in g.sibling_ids
+    assert "ADR-999" not in g.sibling_ids
+    rep = g.report()
     assert rep["defects"].get("sibling_root_missing") == [
+        "../../../../escaped_four_up",
         "../../does-not-exist/docs/adr",
         "~/outside-home",
         "/etc",
