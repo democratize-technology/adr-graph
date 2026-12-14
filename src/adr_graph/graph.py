@@ -6,13 +6,89 @@ intentional frontier (signal) or genuine rot (defect). `ok` fails only on rot.
 
 from __future__ import annotations
 
-from collections import defaultdict, deque
-from dataclasses import dataclass, field
 import fnmatch
+import io
+import json
+import os
+import re
+import subprocess
+import tarfile
+import tempfile
+from collections import defaultdict, deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
-from .config import Policy, load_policy, sibling_root_ids
-from .parser import ADR, parse_dir
+from .config import Policy, load_policy, sibling_root_index
+from .parser import ADR, parse_dir, resolve_aliases
+
+_SAFE_GIT_REF = re.compile(r"^[A-Za-z0-9._/@~^{}-]+$")
+_GIT_ENV_SCRUB = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_COMMON_DIR",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_CONFIG",
+    }
+)
+_MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
+_MAX_ARCHIVE_MEMBERS = 10_000
+
+
+def _clean_git_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_SCRUB}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _validate_git_ref(ref: str) -> str:
+    if not isinstance(ref, str):
+        raise ValueError(f"Invalid baseline git ref: {ref!r}")
+    cleaned = ref.strip()
+    if (
+        not cleaned
+        or cleaned.startswith("-")
+        or any(ch.isspace() or ord(ch) < 32 for ch in cleaned)
+        or not _SAFE_GIT_REF.match(cleaned)
+    ):
+        raise ValueError(f"Invalid baseline git ref: {ref!r}")
+    return cleaned
+
+
+def _rel_posix(path: Path, root: Path) -> str:
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return path.name
+
+
+def _safe_extract_tar(data: bytes, dest: Path) -> None:
+    if len(data) > _MAX_ARCHIVE_BYTES:
+        raise ValueError(f"Baseline git archive exceeds {_MAX_ARCHIVE_BYTES} bytes")
+    state = {"bytes": 0, "count": 0}
+
+    def _member_filter(member: tarfile.TarInfo, dest_path: str) -> tarfile.TarInfo | None:
+        state["count"] += 1
+        if state["count"] > _MAX_ARCHIVE_MEMBERS:
+            raise ValueError(f"Baseline git archive exceeds {_MAX_ARCHIVE_MEMBERS} entries")
+        if member.issym() or member.islnk():
+            raise ValueError(f"Symlink/hardlink refused in baseline archive: {member.name}")
+        filtered = tarfile.data_filter(member, dest_path)
+        if filtered is None:
+            return None
+        state["bytes"] += max(0, filtered.size)
+        if state["bytes"] > _MAX_ARCHIVE_BYTES:
+            raise ValueError(f"Extracted baseline exceeds {_MAX_ARCHIVE_BYTES} bytes")
+        return filtered
+
+    with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+        tf.extractall(path=str(dest), filter=_member_filter)
 
 
 @dataclass
@@ -23,18 +99,34 @@ class Graph:
     inn: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     policy: Policy = field(default_factory=Policy)
     sibling_ids: frozenset[str] = frozenset()
+    sibling_index: dict[str, list[str]] = field(default_factory=dict)
+    missing_sibling_roots: list[str] = field(default_factory=list)
+    duplicate_ids: dict[str, list[Path]] = field(default_factory=dict)
     _cross_root: list[tuple[str, str]] = field(default_factory=list)
 
     @classmethod
     def build(
         cls,
         root: Path,
-        progress_cb: callable[[int, int, str], None] | None = None,
-        log_cb: callable[[str, str], None] | None = None,
-    ) -> "Graph":
-        adrs = parse_dir(root, progress_cb=progress_cb, log_cb=log_cb)
+        progress_cb: Callable[[int, int, str], None] | None = None,
+        log_cb: Callable[[str, str], None] | None = None,
+        *,
+        sibling_base: Path | None = None,
+    ) -> Graph:
+        dups: dict[str, list[Path]] = {}
+        adrs = parse_dir(root, progress_cb=progress_cb, log_cb=log_cb, duplicates=dups)
         pol = load_policy(root)
-        g = cls(adrs=adrs, root=root, policy=pol, sibling_ids=sibling_root_ids(root, pol))
+        sib_index, sib_missing = sibling_root_index(root, pol, base_root=sibling_base)
+        g = cls(
+            adrs=adrs,
+            root=root,
+            policy=pol,
+            sibling_ids=frozenset(sib_index),
+            sibling_index=sib_index,
+            missing_sibling_roots=sib_missing,
+            duplicate_ids=dups,
+        )
+        resolve_aliases(adrs, frozenset(sib_index))
         nodes = set(adrs)
         for nid, adr in adrs.items():
             refs = set(adr.body_refs)
@@ -78,7 +170,7 @@ class Graph:
                 discharged.append(row)
             else:
                 undischarged.append(row)
-        key = lambda r: self._k(r["adr"])  # noqa: E731
+        key = lambda r: self._k(r["adr"])
         return sorted(discharged, key=key), sorted(undischarged, key=key)
 
     def singletons(self) -> tuple[list[str], list[str]]:
@@ -238,14 +330,23 @@ class Graph:
                 alias_map[a] = nid
 
         dark = []
-        from .parser import canon, _FILENUM, link_stem
+        import posixpath
+
+        from .parser import _FILENUM, _ids_derived_from, canon, link_stem
+
         stems = {a.path.stem for a in self.adrs.values()}
+        stems |= {p.stem for paths in self.duplicate_ids.values() for p in paths}
         for nid, adr in self.adrs.items():
             for raw in adr.raw_refs:
                 if raw.startswith(("http://", "https://", "file://", "mailto:", "#")):
                     continue
                 if link_stem(raw) in stems:
                     continue  # names an existing file: Obsidian resolves it
+                target_path = raw.split("|", 1)[0].split("#", 1)[0].strip()
+                if posixpath.normpath(target_path).startswith("../") and (
+                    _ids_derived_from(raw) & self.sibling_ids
+                ):
+                    continue  # leaves this root for a declared sibling's document: cross-root, not dark
                 # raw is a markdown href or the contents of a wikilink ('target|display')
                 text_to_check = raw.split("|")[0].split("#")[0].strip()  # [[x#Heading]] resolves to x
                 c = canon(raw)
@@ -275,19 +376,20 @@ class Graph:
                         dark.append((nid, raw, "unresolved"))
         return sorted(set(dark))
 
-    def unlinked_mentions(self) -> list[tuple[str, str, str]]:
+    def unlinked_mentions(self, include_linked: bool = False) -> list[tuple[str, str, str]]:
         """Returns (adr_id, mention, target_id): plain-text mentions of an ADR in this corpus
         that the mentioning ADR has no edge to (no wikilink, no frontmatter relation).
 
         A signal, not a defect: the prose is accurate, it just draws no edge in the graph.
-        A mention of an ADR the document already links elsewhere is redundant and silent.
+        A mention of an ADR the document already links elsewhere is redundant and silent,
+        unless `include_linked` (remediation links every local mention, ADR-3460 NOROT).
         """
         from .parser import canon
         out = []
         for nid, adr in self.adrs.items():
             for raw in adr.unlinked_refs:
                 c = canon(raw)
-                if c and c != nid and c in self.adrs and c not in self.out[nid]:
+                if c and c != nid and c in self.adrs and (include_linked or c not in self.out[nid]):
                     out.append((nid, raw, c))
         return sorted(set(out), key=lambda t: (self._k(t[0]), self._k(t[2]), t[1]))
 
@@ -348,7 +450,7 @@ class Graph:
                         
         return sorted(list(set(bleeds)))
 
-    def report(self) -> dict:
+    def _report_all(self) -> dict:
         n = len(self.adrs)
         edges = sum(len(v) for v in self.out.values())
         intentional, suspect = self.singletons()
@@ -420,6 +522,141 @@ class Graph:
                 ],
             },
         }
+
+    # Defect classes that count as rot for `ok` (ADR-3460). Singletons join when
+    # the policy disallows them.
+    _ROT = (
+        "broken_dead_links", "reciprocity_breaks", "okf_violations", "dark_nodes",
+        "cross_repo_bleeds", "undischarged_scopes", "duplicate_id",
+        "sibling_root_missing", "unfilled_scaffolds",
+    )
+
+    def sibling_collisions(self) -> list[tuple[str, list[str]]]:
+        """Local ids that also exist in a declared sibling root. A signal, not
+        a defect: id bands are per repository (ADR-3452), so sharing a number
+        with a sibling is normal; ADR-3507 is satisfied by prefixing cross-repo
+        references, and an unprefixed reference always means this corpus."""
+        return sorted((nid, self.sibling_index[nid]) for nid in self.adrs if nid in self.sibling_index)
+
+    def _defects_at_ref(self, ref: str) -> dict:
+        """Defects of this root as it was at a git ref, built from `git archive`."""
+        cleaned_ref = _validate_git_ref(ref)
+        env = _clean_git_env()
+        try:
+            top = subprocess.run(
+                ["git", "-C", str(self.root), "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                check=True,
+                env=env,
+                timeout=15,
+            ).stdout.strip()
+            tree_oid = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    top,
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    "--end-of-options",
+                    f"{cleaned_ref}^{{tree}}",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+                env=env,
+                timeout=15,
+            ).stdout.strip()
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or "").strip() or f"exit status {exc.returncode}"
+            raise ValueError(f"Cannot resolve baseline git ref {cleaned_ref!r}: {detail}") from exc
+
+        rel = self.root.resolve().relative_to(Path(top).resolve())
+        if str(rel) != ".":
+            exists = subprocess.run(
+                ["git", "-C", top, "cat-file", "-e", f"{tree_oid}:{rel.as_posix()}"],
+                capture_output=True,
+                env=env,
+                timeout=15,
+            )
+            if exists.returncode != 0:
+                return {}
+
+        archive_cmd = ["git", "-C", top, "archive", "--format=tar", tree_oid]
+        if str(rel) != ".":
+            archive_cmd.extend(["--", rel.as_posix()])
+        try:
+            data = subprocess.run(
+                archive_cmd,
+                capture_output=True,
+                check=True,
+                env=env,
+                timeout=30,
+            ).stdout
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
+            raise ValueError(f"Failed archiving baseline ref {cleaned_ref!r}: {detail}") from exc
+
+        with tempfile.TemporaryDirectory() as td:
+            _safe_extract_tar(data, Path(td))
+            snap_root = Path(td) if str(rel) == "." else (Path(td) / rel)
+            if not snap_root.is_dir():
+                return {}
+            return Graph.build(snap_root, sibling_base=self.root)._report_with_new_classes()["defects"]
+
+    def _report_with_new_classes(self) -> dict:
+        rep = self._report_all()
+        d = rep["defects"]
+        d["duplicate_id"] = [
+            {"id": k, "paths": sorted(_rel_posix(p, self.root) for p in v)}
+            for k, v in sorted(self.duplicate_ids.items())
+        ]
+        d["sibling_root_missing"] = list(self.missing_sibling_roots)
+        rep["signals"]["shared_ids_with_sibling_roots"] = [
+            {"id": n, "paths": paths} for n, paths in self.sibling_collisions()
+        ]
+        rep["meta"]["documents_on_disk"] = len(self.adrs) + sum(
+            max(0, len(v) - 1) for v in self.duplicate_ids.values()
+        )
+        return rep
+
+    @staticmethod
+    def _baseline_key(kind: str) -> Callable[[Any], str]:
+        """Identity of a defect row across revisions. Most rows are their whole content.
+        An unfilled scaffold is one defect per ADR: filling some of its markers changes the
+        count, which must not turn a pre-existing defect into a new one."""
+        if kind == "unfilled_scaffolds":
+            return lambda x: str(x["adr"])
+        return lambda x: json.dumps(x, sort_keys=True, default=str)
+
+    def report(self, baseline: str | None = None) -> dict:
+        """Topology report. With ``baseline`` (a git ref), every defect is split
+        into ``new_since`` and ``pre_existing`` and ``ok`` is computed on
+        ``new_since`` alone — a control that is red forever is not installed
+        (ADR-9970). Without a baseline everything is new."""
+        rep = self._report_with_new_classes()
+        d = rep["defects"]
+        if baseline is not None:
+            cleaned_baseline = _validate_git_ref(baseline)
+            base = self._defects_at_ref(cleaned_baseline)
+        else:
+            cleaned_baseline = None
+            base = {}
+        new_since: dict[str, list] = {}
+        pre_existing: dict[str, list] = {}
+        for k, v in d.items():
+            key = self._baseline_key(k)
+            seen = {key(x) for x in base.get(k, [])}
+            new_since[k] = [x for x in v if key(x) not in seen]
+            pre_existing[k] = [x for x in v if key(x) in seen]
+        rep["new_since"] = new_since
+        rep["pre_existing"] = pre_existing
+        rep["meta"]["baseline"] = cleaned_baseline
+        rep["ok"] = not any(new_since.get(k) for k in self._ROT) and (
+            not self.policy.disallow_singletons or not new_since.get("orphan_suspects")
+        )
+        return rep
 
     def list_adrs(self, status: str = "", tag: str = "", limit: int = 100, offset: int = 0) -> list[ADR]:
         res = list(self.adrs.values())

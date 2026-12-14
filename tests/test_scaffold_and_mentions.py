@@ -74,13 +74,17 @@ def test_prose_mention_of_foreign_adr_is_signal_not_defect(pair):
     assert rep["signals"]["foreign_mentions"][0]["where"] == "not in this corpus"
 
 
-def test_foreign_mention_in_declared_sibling_root_is_named(pair, tmp_path_factory):
-    sib = tmp_path_factory.mktemp("sib")
+def test_foreign_mention_in_declared_sibling_root_is_named(tmp_path):
+    """The sibling must sit inside the workspace ceiling (ADR-3460 3460-SIBLING bounds)."""
+    root = tmp_path / "platform" / "docs" / "adr"
+    sib = tmp_path / "infra" / "docs" / "adr"
+    root.mkdir(parents=True)
+    sib.mkdir(parents=True)
     _adr(sib, 9964)
-    (pair / "policy.md").write_text(f"---\ntype: policy\nsibling_roots:\n  - {sib}\n---\n")
-    p = pair / "002-x2.md"
-    p.write_text(p.read_text().replace("[[ADR-1]]", "[[ADR-1]] platform ADR-9964"))
-    g = Graph.build(pair)
+    (root / "policy.md").write_text("---\ntype: policy\nsibling_roots:\n  - ../../../infra/docs/adr\n---\n")
+    _adr(root, 1, extra="related:\n  - ADR-2\n", body="[[ADR-2]]")
+    _adr(root, 2, extra="related:\n  - ADR-1\n", body="[[ADR-1]] platform ADR-9964")
+    g = Graph.build(root)
     assert g.foreign_mentions() == [("ADR-2", "ADR-9964", "declared sibling root")]
 
 
@@ -420,3 +424,13 @@ def test_link_naming_an_existing_file_resolves_to_its_declared_id(tmp_path):
     assert g.out["ADR-6"] == {uid}
     rep = g.report()
     assert not rep["defects"]["broken_dead_links"] and not rep["defects"]["dark_nodes"], rep["defects"]
+
+
+def test_remediate_links_sentence_final_mention_but_not_a_file_name(tmp_path):
+    import asyncio
+
+    _adr(tmp_path, 1, extra="related:\n  - ADR-2\n", body="[[ADR-2]]")
+    _adr(tmp_path, 2, extra="related:\n  - ADR-1\n", body="[[ADR-1]]. Per ADR-1. File ADR-1.md stays.")
+    asyncio.run(mutate.remediate_dark_nodes(tmp_path, dry_run=False))
+    text = (tmp_path / "002-x2.md").read_text()
+    assert "Per [[001-x1|ADR-1]]." in text and "File ADR-1.md stays." in text

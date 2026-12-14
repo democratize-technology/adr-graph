@@ -6,6 +6,7 @@ sides of the edge, so a reciprocity break can never be introduced by the tool.
 
 from __future__ import annotations
 
+import difflib
 from pathlib import Path
 from typing import Any
 
@@ -16,24 +17,142 @@ from .parser import _FILENUM, _UUID, canon, parse_dir
 from .config import get_ctx_callbacks, load_policy
 
 _FM_PREFIX = "---\n"
+_PREFIXED_CROSS_REF = re.compile(
+    r"(?<![A-Za-z0-9_-])([A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*-(?:ADR|adr)-\d+(?:-[A-Z0-9]+)*)(?![A-Za-z0-9_-])"
+)
+# Text that is not prose and must never be rewritten (ADR-3460 NOROT): fenced code with
+# backticks or tildes (an unclosed fence runs to end of document), indented code lines,
+# inline code, HTML comments and HTML tags (attribute values included).
+_NON_PROSE = (
+    r"(?ms:^[ ]{0,3}(?P<fence>`{3,}|~{3,}).*?(?:^[ ]{0,3}(?P=fence)[`~]*[ \t]*$|\Z))"
+    r"|(?m:^(?:[ ]{4}|\t).*$)"
+    r"|`[^`\n]+`"
+    r"|<!--[\s\S]*?-->"
+    r"|<a\b[^>]*>[\s\S]*?</a>"
+    r"|</?[A-Za-z][^>\n]*>"
+)
+_CODE_SPANS_RE = re.compile(_NON_PROSE)
+_PROTECTED_SPANS_RE = re.compile(
+    _NON_PROSE
+    + r"|\[\[[^\[\]]+\]\]"
+    r"|\[[^\]]*\]\([^)]+\)"
+    r"|https?://\S+"
+    r"|(?:\w[\w.-]*/)+[\w.-]+"
+    r"|\b[\w.-]+\.(?:md|py|ya?ml|json|toml|tf|sh)\b"
+    r"|(?m:^#+\s+.*$)"
+)
+
+
+def _escape_inserted_pipes_in_tables(before: str, after: str, inserted: set[str]) -> str:
+    """A `|` inside a wikilink splits a Markdown table cell; Obsidian reads `\\|` there.
+    Rewrites never add or remove lines, so rows are compared line by line and only the
+    links this remediation inserted, on rows it changed, are escaped."""
+    old_lines, new_lines = before.split("\n"), after.split("\n")
+    if len(old_lines) != len(new_lines):
+        raise ValueError("remediation changed the line count; refusing to post-process tables")
+    out = []
+    for old, new in zip(old_lines, new_lines):
+        if new != old and new.lstrip().startswith("|"):
+            for link in inserted:
+                new = new.replace(link, link.replace("|", "\\|"))
+        out.append(new)
+    return "\n".join(out)
+
+
+def _split_raw_frontmatter(text: str) -> tuple[str | None, str]:
+    """Return ``(raw_frontmatter_with_delimiters, body)`` without re-serializing YAML."""
+    if not text.startswith(_FM_PREFIX):
+        return None, text
+    end = text.find("\n---", len(_FM_PREFIX))
+    if end == -1:
+        raise ValueError("Unclosed YAML frontmatter delimiter")
+    raw_yaml = text[len(_FM_PREFIX) : end]
+    parsed = yaml.safe_load(raw_yaml)
+    if parsed is not None and not isinstance(parsed, dict):
+        raise ValueError("YAML frontmatter must parse to a mapping")
+    close_end = end + 4
+    if close_end < len(text) and text[close_end] == "\n":
+        close_end += 1
+    return text[:close_end], text[close_end:]
 
 
 def _load(path: Path) -> tuple[dict, str]:
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text = path.read_text(encoding="utf-8")
     if text.startswith(_FM_PREFIX):
         end = text.find("\n---", len(_FM_PREFIX))
-        if end != -1:
-            meta = yaml.safe_load(text[len(_FM_PREFIX):end]) or {}
-            body = text[end + 4:]
-            if body.startswith("\n"):
-                body = body[1:]
-            return (meta if isinstance(meta, dict) else {}), body
+        if end == -1:
+            raise ValueError(f"Unclosed YAML frontmatter in {path}")
+        meta = yaml.safe_load(text[len(_FM_PREFIX) : end]) or {}
+        if not isinstance(meta, dict):
+            raise ValueError(f"YAML frontmatter in {path} is not a mapping")
+        body = text[end + 4 :]
+        if body.startswith("\n"):
+            body = body[1:]
+        return meta, body
     return {}, text
 
 
-def _write(path: Path, meta: dict, body: str) -> None:
+def _render_doc(meta: dict, body: str) -> str:
     fm = yaml.safe_dump(meta, sort_keys=False, default_flow_style=False, allow_unicode=True, width=10**6).strip()
-    path.write_text(f"---\n{fm}\n---\n\n{body.lstrip()}", encoding="utf-8")
+    reparsed = yaml.safe_load(fm) or {}
+    if reparsed != meta:
+        raise ValueError("YAML frontmatter failed round-trip verification")
+    return f"---\n{fm}\n---\n\n{body.lstrip()}"
+
+
+def _reassemble_preserving_frontmatter(raw_fm: str | None, meta: dict, body: str) -> str:
+    if raw_fm is None:
+        return _render_doc(meta, body)
+    sep = "" if raw_fm.endswith("\n\n") or body.startswith("\n") else "\n"
+    return f"{raw_fm}{sep}{body.lstrip()}" if not body.startswith("\n") else f"{raw_fm}{body}"
+
+
+def _replace_outside_spans(
+    text: str,
+    protected_re: re.Pattern[str],
+    target_re: re.Pattern[str],
+    replacement: str,
+) -> str:
+    out: list[str] = []
+    pos = 0
+    for match in protected_re.finditer(text):
+        if match.start() > pos:
+            out.append(target_re.sub(replacement, text[pos : match.start()]))
+        out.append(match.group(0))
+        pos = match.end()
+    if pos < len(text):
+        out.append(target_re.sub(replacement, text[pos:]))
+    return "".join(out)
+
+
+def _insert_into_references_section(body: str, added_links: list[str]) -> str:
+    block = "\n".join(added_links)
+    for heading in ("## References", "## Related"):
+        m = re.search(rf"(?m)^{re.escape(heading)}\s*$", body)
+        if m:
+            next_h = re.search(r"(?m)^##\s+", body[m.end() :])
+            if next_h:
+                insert_at = m.end() + next_h.start()
+                prefix = body[:insert_at].rstrip("\n")
+                suffix = body[insert_at:]
+                return f"{prefix}\n{block}\n\n{suffix}"
+            return f"{body.rstrip()}\n{block}\n"
+    return f"{body.rstrip()}\n\n## References\n\n{block}\n"
+
+
+def _unified_diff(path: Path, old_text: str, new_text: str) -> str:
+    return "".join(
+        difflib.unified_diff(
+            old_text.splitlines(keepends=True),
+            new_text.splitlines(keepends=True),
+            fromfile=f"a/{path.name}",
+            tofile=f"b/{path.name}",
+        )
+    )
+
+
+def _write(path: Path, meta: dict, body: str) -> None:
+    path.write_text(_render_doc(meta, body), encoding="utf-8")
 
 
 def _append_unique(meta: dict, key: str, value: str) -> bool:
@@ -567,111 +686,173 @@ async def migrate_okf(root: Path, dry_run: bool = True, ctx: Any = None) -> dict
 
 
 async def remediate_dark_nodes(root: Path, dry_run: bool = True, ctx: Any = None) -> dict[str, Any]:
-    """Find plain-text ADR references or malformed wikilinks and convert them to valid wikilinks."""
+    """Find plain-text ADR references or malformed wikilinks and convert them to valid wikilinks.
+
+    Per ADR-3460 (3460-NOROT): never writes a wikilink whose target is absent
+    from this corpus; cross-root and unresolved mentions stay prose and are
+    reported in ``skipped_unresolved``; unified diffs are returned in ``diffs``.
+    """
     from .graph import Graph
     progress_cb, log_cb = get_ctx_callbacks(ctx)
     g = Graph.build(root, progress_cb=progress_cb, log_cb=log_cb)
-    dark = g.dark_nodes() + g.unlinked_mentions()
-    
-    by_adr = {}
+    # dark_nodes() holds links only; prose mentions are split into unlinked_mentions()
+    # (target in this corpus) and foreign_mentions() (not here: reported, never linked)
+    dark = g.dark_nodes() + g.unlinked_mentions(include_linked=True) + [(n, raw, "unresolved") for n, raw, _ in g.foreign_mentions()]
+
+    by_adr: dict[str, list[tuple[str, str]]] = {}
     for nid, raw, intended in dark:
-        if nid not in by_adr:
-            by_adr[nid] = []
-        by_adr[nid].append((raw, intended))
-        
-    changes = []
-    
+        by_adr.setdefault(nid, []).append((raw, intended))
+
+    changes: list[str] = []
+    skipped_unresolved: list[dict[str, str]] = []
+    diffs: dict[str, str] = {}
+
+    for nid, adr in sorted(g.adrs.items()):
+        _, raw_body = _load(adr.path)
+        for pref in sorted(set(_PREFIXED_CROSS_REF.findall(raw_body))):
+            skipped_unresolved.append(
+                {"adr": nid, "raw_ref": pref, "intended_id": canon(pref) or "unresolved", "reason": "cross_root"}
+            )
+
     total = len(by_adr)
-    for i, (nid, issues) in enumerate(by_adr.items()):
+    for i, (nid, issues) in enumerate(sorted(by_adr.items())):
         if ctx:
             await ctx.report_progress(i, total)
         if nid not in g.adrs:
             continue
         path = g.adrs[nid].path
-        meta, body = _load(path)
-        
+        orig_text = path.read_text(encoding="utf-8")
+        raw_fm, body = _split_raw_frontmatter(orig_text)
+        meta, _ = _load(path)
+
         file_changed = False
-        
+        body_before = body
+        inserted: set[str] = set()
+
         for raw, intended in issues:
             if intended != "unresolved" and intended in g.adrs:
                 target_adr = g.adrs[intended]
                 correct_wiki = f"[[{target_adr.path.stem}|{target_adr.id}]]"
-                
-                # If it's already a wikilink but malformed (ghost node), replace it directly
-                if f"[[{raw}]]" in body:
-                    body = body.replace(f"[[{raw}]]", correct_wiki)
-                    file_changed = True
-                else:
-                    # It's likely a plain text mention
-                    pattern = r'\b' + re.escape(raw) + r'\b'
-                    new_body = re.sub(pattern, correct_wiki, body)
-                    if new_body != body:
-                        body = new_body
+                inserted.add(correct_wiki)
+
+                if raw != f"{target_adr.path.stem}|{target_adr.id}" and f"[[{raw}]]" in body:
+                    malformed_re = re.compile(re.escape(f"[[{raw}]]"))
+                    updated_wiki = _replace_outside_spans(body, _CODE_SPANS_RE, malformed_re, correct_wiki)
+                    if updated_wiki != body:
+                        body = updated_wiki
                         file_changed = True
-                        
+
+                # not inside a longer token or a file name (ADR-1.md); a sentence-final period is prose
+                prose_re = re.compile(r"(?<![A-Za-z0-9_/-])" + re.escape(raw) + r"(?![-A-Za-z0-9_/]|\.[A-Za-z0-9])")
+                updated_prose = _replace_outside_spans(body, _PROTECTED_SPANS_RE, prose_re, correct_wiki)
+                if updated_prose != body:
+                    body = updated_prose
+                    file_changed = True
+            else:
+                cid = canon(raw)
+                reason = "cross_root" if (cid and cid in g.sibling_ids) else "unresolved"
+                skipped_unresolved.append(
+                    {"adr": nid, "raw_ref": raw, "intended_id": cid or intended, "reason": reason}
+                )
+
         if file_changed:
+            body = _escape_inserted_pipes_in_tables(body_before, body, inserted)
+            new_text = _reassemble_preserving_frontmatter(raw_fm, meta, body)
+            diff_text = _unified_diff(path, orig_text, new_text)
+            if not diff_text:
+                continue  # a rewrite that changes no byte fixed nothing; never report it as fixed
+            diffs[path.name] = diff_text
             msg = f"Fixed dark nodes in {nid}"
             changes.append(msg)
             if ctx:
                 await ctx.info(msg)
             if not dry_run:
-                _write(path, meta, body)
-                
+                path.write_text(new_text, encoding="utf-8")
+
     if ctx:
         await ctx.report_progress(total, total)
 
-    return {"ok": True, "dry_run": dry_run, "changes": changes, "remediated_count": len(changes)}
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "changes": changes,
+        "remediated_count": len(changes),
+        "skipped_unresolved": skipped_unresolved,
+        "diffs": diffs,
+    }
 
 
 async def remediate_drift(root: Path, dry_run: bool = True, ctx: Any = None) -> dict[str, Any]:
     """Find nodes where frontmatter typed edges exist but are missing from body links (drift),
-    and append them to the body as wikilinks."""
+    and append them to the body as wikilinks.
+
+    Per ADR-3460 (3460-NOROT): never writes a wikilink whose target is absent
+    from this corpus; unresolved/cross-root targets are reported in
+    ``skipped_unresolved`` and unified diffs are returned in ``diffs``.
+    """
     from .graph import Graph
     progress_cb, log_cb = get_ctx_callbacks(ctx)
     g = Graph.build(root, progress_cb=progress_cb, log_cb=log_cb)
     drifts = g.drift()
-    
-    changes = []
-    
+
+    changes: list[str] = []
+    skipped_unresolved: list[dict[str, str]] = []
+    diffs: dict[str, str] = {}
+
+    for nid, adr in sorted(g.adrs.items()):
+        fm_all: set[str] = set()
+        for key in ("supersedes", "superseded_by", "related"):
+            fm_all.update(adr.fm.get(key) or [])
+        for c in sorted(fm_all - set(g.adrs) - {nid}):
+            reason = "cross_root" if c in g.sibling_ids else "unresolved"
+            skipped_unresolved.append({"adr": nid, "target": c, "reason": reason})
+
     total = len(drifts)
-    for i, (nid, only_fm, only_body) in enumerate(drifts):
+    for i, (nid, only_fm, _only_body) in enumerate(drifts):
         if ctx:
             await ctx.report_progress(i, total)
-        if not only_fm:
+        if not only_fm or nid not in g.adrs:
             continue
-            
-        if nid not in g.adrs:
-            continue
+
         path = g.adrs[nid].path
-        meta, body = _load(path)
-        
-        added_links = []
+        orig_text = path.read_text(encoding="utf-8")
+        raw_fm, body = _split_raw_frontmatter(orig_text)
+        meta, _ = _load(path)
+
+        added_links: list[str] = []
         for c in only_fm:
-            target_id = g.adrs[c].id if c in g.adrs else c
             if c in g.adrs:
+                target_id = g.adrs[c].id
                 stem = g.adrs[c].path.stem
                 added_links.append(f"- [[{stem}|{target_id}]]")
-            else:
-                added_links.append(f"- [[{target_id}]]")
-        
-        if "## References" in body:
-            append_str = "\n" + "\n".join(added_links) + "\n"
-        elif "## Related" in body:
-            append_str = "\n" + "\n".join(added_links) + "\n"
-        else:
-            append_str = "\n\n## References\n\n" + "\n".join(added_links) + "\n"
-            
-        msg = f"Fixed drift in {nid}: added {len(only_fm)} missing body links"
+
+        if not added_links:
+            continue
+
+        new_body = _insert_into_references_section(body, added_links)
+        new_text = _reassemble_preserving_frontmatter(raw_fm, meta, new_body)
+        diff_text = _unified_diff(path, orig_text, new_text)
+        if diff_text:
+            diffs[path.name] = diff_text
+
+        msg = f"Fixed drift in {nid}: added {len(added_links)} missing body links"
         changes.append(msg)
         if ctx:
             await ctx.info(msg)
         if not dry_run:
-            _write(path, meta, body + append_str)
-            
+            path.write_text(new_text, encoding="utf-8")
+
     if ctx:
         await ctx.report_progress(total, total)
 
-    return {"ok": True, "dry_run": dry_run, "changes": changes, "remediated_count": len(changes)}
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "changes": changes,
+        "remediated_count": len(changes),
+        "skipped_unresolved": skipped_unresolved,
+        "diffs": diffs,
+    }
 
 async def remediate_dead_links(root: Path, dry_run: bool = True, ctx: Any = None) -> dict[str, Any]:
     """Find and remove references to non-existent ADRs from both frontmatter and body."""

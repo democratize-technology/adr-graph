@@ -149,11 +149,12 @@ async def get_graph(ctx: Context = CurrentContext()) -> Graph:
 
 
 @mcp.tool(app=True)
-async def validate(g: Graph = Depends(get_graph)) -> ToolResult:
-    """Full topology report. `ok` is False only on genuine rot (undeclared dead
-    links or broken reciprocity) — intentional singletons and planned forward
-    references are reported under `signals`, never as failures. Returns self-navigable Markdown containing JSON-LD."""
-    res = g.report()
+async def validate(baseline: str | None = None, g: Graph = Depends(get_graph)) -> ToolResult:
+    """Full topology report. With `baseline` (a git ref), splits defects into
+    `new_since` and `pre_existing` and computes `ok` on `new_since` alone.
+    Intentional singletons, shared sibling ids, and planned forward references
+    are reported under `signals`, never as failures. Returns self-navigable Markdown containing JSON-LD."""
+    res = g.report(baseline=baseline)
     return format_validate(res)
 
 

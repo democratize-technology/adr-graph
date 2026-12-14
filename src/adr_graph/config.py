@@ -16,6 +16,7 @@ from typing import Any
 import yaml
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+
 class ADRSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="", env_file=".env", env_file_encoding="utf-8", extra="ignore")
     
@@ -58,7 +59,7 @@ DEFAULT_DISALLOW_SINGLETONS = True
 SEED_STATUSES = DEFAULT_SEED_STATUSES
 SEED_TAGS = DEFAULT_SEED_TAGS
 
-_FM_SPLIT = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.S)
+_FM_SPLIT = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -156,28 +157,59 @@ def _as_paths(val: Any) -> tuple[str, ...]:
 
 
 def sibling_root_ids(root: Path, policy: Policy) -> frozenset[str]:
-    """Canonical ADR ids present in the declared sibling roots.
+    """Canonical ADR ids present in the declared sibling roots."""
+    return frozenset(sibling_root_index(root, policy)[0])
 
-    Used to disposition a reference that does not resolve in THIS root: if it
-    resolves in a declared sibling, it is a cross-root coverage edge (signal),
-    not a dangling reference (defect).
+
+def _workspace_ceiling(anchor: Path) -> Path:
+    """Return the workspace ceiling (at most 3 levels above ``anchor``, never ``/`` unless ``anchor`` is ``/``)."""
+    resolved = anchor.resolve()
+    levels_up = min(3, max(0, len(resolved.parents) - 1))
+    return resolved.parents[levels_up - 1] if levels_up > 0 else resolved
+
+
+def sibling_root_index(
+    root: Path,
+    policy: Policy,
+    *,
+    base_root: Path | None = None,
+) -> tuple[dict[str, list[str]], list[str]]:
+    """Canonical ids in the declared sibling roots, with workspace-relative paths,
+    and declared roots that do not exist or escape the workspace ceiling (ADR-3460).
+
+    Rejects home-directory ``~`` expansion, absolute paths, paths escaping
+    more than 3 levels above ``base_root or root``, and file symlinks resolving
+    outside the workspace ceiling (CWE-22 / CWE-59 / CWE-200).
     """
-    if not policy.sibling_roots:
-        return frozenset()
-    found: set[str] = set()
+    from .parser import parse_dir
+
+    anchor = (base_root or root).resolve()
+    ceiling = _workspace_ceiling(anchor)
+
+    found: dict[str, list[str]] = {}
+    missing: list[str] = []
     for spec in policy.sibling_roots:
-        p = Path(spec).expanduser()
-        if not p.is_absolute():
-            p = (root / spec).resolve()
-        try:
-            entries = list(p.glob("*.md"))
-        except OSError:
+        raw_spec = str(spec).strip()
+        if not raw_spec or raw_spec.startswith("~") or Path(raw_spec).is_absolute():
+            missing.append(raw_spec or str(spec))
             continue
-        for f in entries:
-            m = re.match(r"0*(\d+)", f.name)
-            if m:
-                found.add(f"ADR-{int(m.group(1))}")
-    return frozenset(found)
+        p = (anchor / raw_spec).resolve()
+        if not p.is_relative_to(ceiling) or not p.is_dir():
+            missing.append(raw_spec)
+            continue
+        sib_adrs = parse_dir(p)
+        for nid, adr in sorted(sib_adrs.items()):
+            if adr.type.lower() == "policy":
+                continue
+            try:
+                resolved_adr = adr.path.resolve()
+                if not resolved_adr.is_relative_to(ceiling):
+                    continue
+                rel_path = resolved_adr.relative_to(ceiling).as_posix()
+            except (OSError, ValueError):
+                continue
+            found.setdefault(nid, []).append(rel_path)
+    return found, missing
 
 
 def resolve_root(explicit: str | None = None) -> Path:
