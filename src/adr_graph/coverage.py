@@ -14,7 +14,9 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
+import sys
 from typing import Any
 
 from .auditor import get_repo_root, path_matches, extract_requirements
@@ -457,26 +459,36 @@ def install_git_hook(repo_root: Path | None = None, hook_type: str = "pre-commit
             "hook_path": str(hook_file),
         }
 
-    script_content = """#!/usr/bin/env sh
+    # The interpreter installing the hook can run adr-graph even when no `adr-graph` script is
+    # on PATH (a uv/venv project dependency); it is the fallback the hook records.
+    python = shlex.quote(sys.executable)
+    script_content = f"""#!/usr/bin/env sh
 # Installed by adr-graph
-# Verifies ADR graph integrity and audits staged changes against invariants
+# Verifies ADR graph integrity and audits staged changes against invariants.
+# Fails closed: a commit is never accepted unverified because the tool is missing.
 
 set -e
 
-if ! command -v adr-graph >/dev/null 2>&1; then
-    # adr-graph not installed in PATH, skip check
-    exit 0
+if command -v adr-graph >/dev/null 2>&1; then
+    run_adr_graph() {{ adr-graph "$@"; }}
+elif {python} -c "import adr_graph" >/dev/null 2>&1; then
+    run_adr_graph() {{ {python} -m adr_graph "$@"; }}
+else
+    echo "❌ [adr-graph] adr-graph is not on PATH and the interpreter that installed this hook" >&2
+    echo "   ({python}) can no longer import it. Commit NOT verified." >&2
+    echo "   Install adr-graph on PATH, or re-run 'adr-graph install-hook --force'." >&2
+    exit 1
 fi
 
 echo "🔍 [adr-graph] Validating ADR graph integrity..."
-if ! adr-graph validate >/dev/null 2>&1; then
+if ! run_adr_graph validate >/dev/null 2>&1; then
     echo "❌ [adr-graph] Architecture decision graph has defects (broken links, singletons, or reciprocity breaks)!" >&2
     echo "   Run 'adr-graph validate' to inspect and remediate." >&2
     exit 1
 fi
 
 echo "🔍 [adr-graph] Auditing staged code changes against governing ADR invariants..."
-if ! adr-graph audit >/dev/null 2>&1; then
+if ! run_adr_graph audit >/dev/null 2>&1; then
     echo "❌ [adr-graph] Staged code violates governing ADR invariants!" >&2
     echo "   Run 'adr-graph audit' to inspect violations or propose a superseding ADR." >&2
     exit 1
@@ -488,8 +500,9 @@ exit 0
     hook_file.write_text(script_content, encoding="utf-8")
     try:
         os.chmod(hook_file, 0o755)
-    except OSError:
-        pass
+    except OSError as e:
+        # git silently skips a hook it cannot execute: reporting success here would be a fake pass
+        return {"ok": False, "error": f"installed {hook_file} but could not make it executable: {e}"}
 
     return {
         "ok": True,

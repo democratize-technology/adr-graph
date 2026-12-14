@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import stat
+import subprocess
 import textwrap
 import pytest
 
@@ -205,3 +206,60 @@ def test_cli_coverage_and_subcommands(repo_with_coverage, capsys):
     # May fail or pass depending on current working directory, but should execute
     out3, _ = capsys.readouterr()
     assert rc3 in (0, 1)
+
+
+def _hook_repo(tmp_path: Path, body: str = "[[ADR-2]]") -> Path:
+    repo = tmp_path / "repo"
+    adr = repo / "docs" / "adr"
+    adr.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    for n, other, text in ((1, 2, body), (2, 1, "[[ADR-1]]")):
+        (adr / f"00{n}-x.md").write_text(
+            f"---\nid: ADR-{n}\ntype: adr\ntitle: T{n}\ndescription: d\nstatus: accepted\n"
+            f"aliases: [ADR-{n}]\ntimestamp: 2026-11-08\nrelated:\n  - ADR-{other}\n---\n\n# T{n}\n\n{text}\n",
+            encoding="utf-8",
+        )
+    return repo
+
+
+def _run_hook(repo: Path) -> subprocess.CompletedProcess[str]:
+    """Run the installed hook the way git does, with no adr-graph script on PATH."""
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(repo)}
+    return subprocess.run(
+        [str(repo / ".git" / "hooks" / "pre-commit")], cwd=repo, env=env, capture_output=True, text=True, check=False
+    )
+
+
+def test_hook_runs_through_installing_interpreter_when_not_on_path(tmp_path: Path):
+    repo = _hook_repo(tmp_path)
+    assert install_git_hook(repo_root=repo)["ok"] is True
+    proc = _run_hook(repo)
+    assert proc.returncode == 0, proc.stderr
+    assert "verification passed" in proc.stdout
+
+
+def test_hook_blocks_commit_on_graph_defect(tmp_path: Path):
+    repo = _hook_repo(tmp_path, body="[[ADR-2]] and [[ADR-99]]")
+    assert install_git_hook(repo_root=repo)["ok"] is True
+    proc = _run_hook(repo)
+    assert proc.returncode == 1 and "defects" in proc.stderr
+
+
+def test_hook_fails_closed_when_adr_graph_cannot_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    repo = _hook_repo(tmp_path)
+    monkeypatch.setattr("adr_graph.coverage.sys.executable", str(tmp_path / "no such python"))
+    assert install_git_hook(repo_root=repo)["ok"] is True
+    proc = _run_hook(repo)
+    assert proc.returncode == 1
+    assert "NOT verified" in proc.stderr
+
+
+def test_hook_install_reports_failure_when_not_executable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    (tmp_path / ".git").mkdir()
+
+    def deny(*_a: object, **_k: object) -> None:
+        raise PermissionError("chmod denied")
+
+    monkeypatch.setattr("adr_graph.coverage.os.chmod", deny)
+    res = install_git_hook(repo_root=tmp_path)
+    assert res["ok"] is False and "executable" in res["error"]
