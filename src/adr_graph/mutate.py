@@ -121,7 +121,9 @@ def rename(root: Path, old: str, new: str, dry_run: bool = True) -> dict[str, An
     old_adr = adrs[old_id]
     old_path = old_adr.path
     old_num = old_adr.num
-    _seg = new_id.split("-")[1] if "-" in new_id else ""
+    # Only an 'ADR-' prefix denotes an integer id: a UUID's second segment can
+    # be all digits (e.g. e491aa8e-3205-...) and must not be misread as one.
+    _seg = new_id.split("-")[1] if new_id.startswith("ADR-") else ""
     new_num = int(_seg) if _seg.isdigit() else None  # None for UUID-keyed corpora
 
     m = _FILENUM.match(old_path.name)

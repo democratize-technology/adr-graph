@@ -349,6 +349,29 @@ def test_cascade_rename(corpus):
     assert "../other-repo/010-a.md" in content4
 
 
+def test_rename_uuid_ids_with_digit_bearing_segments(tmp_path):
+    """UUID renames must not misread UUID segments as integer ids.
+
+    The new id's second segment ("3205") is all digits, and the old id's
+    filename matches the integer-file-number pattern; neither may be read
+    as an 'ADR-<int>' renumbering.
+    """
+    old_id = "12345678-1234-5678-1234-567812345678"
+    new_id = "e491aa8e-3205-5575-b2cb-2cb00916b8c8"
+    (tmp_path / f"{old_id}.md").write_text(
+        f"---\nid: {old_id}\ntype: adr\ntitle: \"T\"\nstatus: accepted\n---\n\nBody.\n",
+        encoding="utf-8",
+    )
+    res = mutate.rename(tmp_path, old_id, new_id, dry_run=False)
+    assert res["ok"] is True
+    assert not (tmp_path / f"{old_id}.md").exists()
+    assert (tmp_path / f"{new_id}.md").exists()
+    g = Graph.build(tmp_path)
+    assert new_id in g.adrs
+    assert old_id not in g.adrs
+    assert f"id: {new_id}" in g.adrs[new_id].path.read_text(encoding="utf-8")
+
+
 def test_list_adrs_pagination(corpus):
     g = Graph.build(corpus)
     accepted = g.list_adrs(status="accepted", limit=3, offset=1)
