@@ -23,9 +23,10 @@ import yaml
 
 _NUM = re.compile(r"ADR-0*(\d+)", re.I)
 _FILENUM = re.compile(r"^0*(\d+)\b")
-_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 _WIKI = re.compile(r"\[\[([^\[\]]+)\]\]")
 _MDLINK = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+_CODE = re.compile(r"```.*?```|`[^`\n]*`", re.DOTALL)
 _FM_SPLIT = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.S)
 
 
@@ -37,12 +38,24 @@ def canon(text: object) -> str | None:
     s = str(text).strip()
     if s.isdigit():
         return f"ADR-{int(s)}"
+    # A UUID link target wins over everything else: checked before `_NUM`, so an
+    # `ADR-n` in the display text cannot retarget it.
+    uid = _uuid_target(s)
+    if uid:
+        return uid
     m = _NUM.search(s)
     if m:
         return f"ADR-{int(m.group(1))}"
-    if _UUID.match(s):
-        return s.lower()
     return None
+
+
+def _uuid_target(s: str) -> str | None:
+    """The UUID that a reference targets, in any link form: `uuid`, `uuid|display`,
+    `uuid#heading`, `./dir/uuid.md`. Lowercased; None when the target is not a UUID."""
+    target = s.split("|", 1)[0].split("#", 1)[0].strip().rsplit("/", 1)[-1]
+    if target.lower().endswith(".md"):
+        target = target[:-3]
+    return target.lower() if _UUID.match(target) else None
 
 
 def _canon_from_href(href: str) -> tuple[str | None, bool]:
@@ -116,7 +129,7 @@ def parse_file(path: Path, log_cb: callable[[str, str], None] | None = None) -> 
     if not isinstance(meta, dict):
         meta = {}
 
-    nid = canon(meta.get("id"))
+    nid = canon(meta.get("id")) or _uuid_target(path.name)
     fnum = _FILENUM.match(path.name)
     if not nid and fnum:
         nid = f"ADR-{int(fnum.group(1))}"
@@ -124,7 +137,8 @@ def parse_file(path: Path, log_cb: callable[[str, str], None] | None = None) -> 
     num = int(nid.split("-")[1]) if nid.startswith("ADR-") and nid.split("-")[1].isdigit() else -1
 
     adr = ADR(id=nid, num=num, path=path)
-    adr.todo_markers = text.count("TODO(adr-graph)")
+    # Code fences and spans are excluded: an ADR may document the marker convention itself.
+    adr.todo_markers = _CODE.sub("", text).count("TODO(adr-graph)")
     adr.unparseable_yaml = unparseable
     adr.raw_fm = meta
     adr.title = str(meta.get("title") or path.stem)
@@ -210,4 +224,30 @@ def parse_dir(
             progress_cb(i, total, path.name)
         adr = parse_file(path, log_cb=log_cb)
         adrs[adr.id] = adr
+    _resolve_file_targets(adrs)
     return adrs
+
+
+def link_stem(raw: str) -> str:
+    """The file a link names, as Obsidian resolves it: `x|display`, `x#heading`, `dir/x.md` -> `x`."""
+    target = raw.split("|", 1)[0].split("#", 1)[0].strip().rsplit("/", 1)[-1]
+    return target[:-3] if target.lower().endswith(".md") else target
+
+
+def _resolve_file_targets(adrs: dict[str, ADR]) -> None:
+    """A link whose target is an existing file's name points at THAT file's ADR, whatever
+    id its display text spells (Obsidian follows the name). Per-file parsing cannot know
+    other files' names or declared ids, so the display-derived id is corrected here; it is
+    dropped only when it names no ADR at all, never when it is a real edge of its own."""
+    by_stem = {adr.path.stem: nid for nid, adr in adrs.items()}
+    for nid, adr in adrs.items():
+        for raw in adr.raw_refs:
+            target = by_stem.get(link_stem(raw))
+            if target is None:
+                continue
+            spelled = canon(raw)
+            if spelled and spelled != target and spelled not in adrs:
+                adr.body_refs.discard(spelled)
+                adr.body_cross.discard(spelled)
+            if target != nid:
+                adr.body_refs.add(target)

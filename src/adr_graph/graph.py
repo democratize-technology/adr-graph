@@ -238,13 +238,16 @@ class Graph:
                 alias_map[a] = nid
 
         dark = []
-        from .parser import canon, _FILENUM
+        from .parser import canon, _FILENUM, link_stem
+        stems = {a.path.stem for a in self.adrs.values()}
         for nid, adr in self.adrs.items():
             for raw in adr.raw_refs:
                 if raw.startswith(("http://", "https://", "file://", "mailto:", "#")):
                     continue
+                if link_stem(raw) in stems:
+                    continue  # names an existing file: Obsidian resolves it
                 # raw is a markdown href or the contents of a wikilink ('target|display')
-                text_to_check = raw.split("|")[0].strip()
+                text_to_check = raw.split("|")[0].split("#")[0].strip()  # [[x#Heading]] resolves to x
                 c = canon(raw)
                 m = _FILENUM.match(text_to_check)
 
@@ -313,13 +316,14 @@ class Graph:
         seed status (policy.seed_statuses, default proposed/draft/seed) is work in progress: a
         signal. Any other status with markers left is a decision shipped as a template: a defect.
         """
-        signals, defects = [], []
-        for nid, adr in self.adrs.items():
+        signals: list[dict] = []
+        defects: list[dict] = []
+        for nid in sorted(self.adrs, key=self._k):
+            adr = self.adrs[nid]
             if adr.todo_markers:
                 row = {"adr": nid, "status": adr.status, "markers": adr.todo_markers}
                 (signals if adr.status in self.policy.seed_statuses else defects).append(row)
-        key = lambda r: self._k(r["adr"])  # noqa: E731
-        return sorted(signals, key=key), sorted(defects, key=key)
+        return signals, defects
 
     def cross_repo_bleeds(self) -> list[tuple[str, str]]:
         """Returns list of (adr_id, raw_ref) where a wikilink points outside the vault, or is nested inside an external markdown link."""

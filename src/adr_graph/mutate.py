@@ -9,11 +9,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import json
 import re
 import yaml
 
-from .parser import _FILENUM, canon, parse_dir
+from .parser import _FILENUM, _UUID, canon, parse_dir
 from .config import get_ctx_callbacks, load_policy
 
 _FM_PREFIX = "---\n"
@@ -117,6 +116,10 @@ def rename(root: Path, old: str, new: str, dry_run: bool = True) -> dict[str, An
         return {"ok": False, "error": f"ADR {old_id} not found"}
     if new_id in adrs:
         return {"ok": False, "error": f"Target ADR {new_id} already exists"}
+    if old_id.startswith("ADR-") != new_id.startswith("ADR-"):
+        # References are rewritten per scheme (integer pattern vs UUID stem); a cross-scheme
+        # rename would move the file and leave every `ADR-n` reference and the id itself behind.
+        return {"ok": False, "error": f"cannot rename {old_id} to {new_id}: integer and UUID ids are different schemes"}
 
     old_adr = adrs[old_id]
     old_path = old_adr.path
@@ -142,7 +145,7 @@ def rename(root: Path, old: str, new: str, dry_run: bool = True) -> dict[str, An
 
     changes = []
     if new_num is not None:
-        pattern = re.compile(rf"\bADR-0*{old_num}\b", re.I)
+        pattern = re.compile(rf"\bADR-0*{old_num}\b", re.IGNORECASE)
     else:
         # UUID-keyed corpora: ids are rewritten via stem replacement below.
         pattern = re.compile(r"(?!)")
@@ -211,6 +214,11 @@ def rename(root: Path, old: str, new: str, dry_run: bool = True) -> dict[str, An
 
 _SLUG_MAX = 60
 TODO_MARKER = "TODO(adr-graph)"
+# `status` is written bare and read back as a keyword, so only keyword shapes are accepted.
+_STATUS = re.compile(r"[a-z][a-z0-9_-]*")
+# A scalar is written unquoted only if it has this shape AND reads back as the same string
+# (bare `null`, `yes`, `123` would load as None/True/int).
+_BARE = re.compile(r"[\w./-]+")
 
 
 def slugify(text: str, max_len: int = _SLUG_MAX) -> str:
@@ -238,8 +246,16 @@ def _first_sentence(text: str, max_len: int = 160) -> str:
 
 
 def _q(value: str) -> str:
-    """A double-quoted YAML scalar (JSON strings are valid YAML); safe for colons and apostrophes."""
-    return json.dumps(" ".join(value.split()), ensure_ascii=False)
+    """A double-quoted YAML scalar, whitespace-collapsed. PyYAML does the escaping, so quotes,
+    backslashes and characters YAML forbids raw (DEL, C1 controls) round-trip intact."""
+    return yaml.safe_dump(" ".join(value.split()), default_style='"', allow_unicode=True, width=10**6).rstrip("\n")
+
+
+def _scalar(value: str) -> str:
+    """`value` bare when that reads back as the same string, otherwise double-quoted."""
+    if _BARE.fullmatch(value) and yaml.safe_load(value) == value:
+        return value
+    return _q(value)
 
 
 def _scaffold_frontmatter(meta: dict) -> str:
@@ -250,12 +266,12 @@ def _scaffold_frontmatter(meta: dict) -> str:
     lines.append(f"title: {_q(meta['title'])}")
     lines.append(f"description: {_q(meta['description'])}")
     lines.append(f"status: {meta['status']}")
-    lines.append(f"aliases: [{', '.join(meta['aliases'])}]")
+    lines.append(f"aliases: [{', '.join(_scalar(a) for a in meta['aliases'])}]")
     if meta.get("tags"):
-        lines.append(f"tags: [{', '.join(_q(t) if not re.fullmatch(r'[\w-]+', t) else t for t in meta['tags'])}]")
+        lines.append(f"tags: [{', '.join(_scalar(t) for t in meta['tags'])}]")
     if meta.get("code_paths"):
         lines.append("code_paths:")
-        lines.extend(f"  - {_q(p) if not re.fullmatch(r'[\w./-]+', p) else p}" for p in meta["code_paths"])
+        lines.extend(f"  - {_scalar(p)}" for p in meta["code_paths"])
     lines.append(f"timestamp: {meta['timestamp']}")
     if meta.get("related"):
         lines.append("related:")
@@ -281,13 +297,33 @@ def propose(
     placeholder text; `validate` flags the markers (a defect once the ADR leaves seed status).
     """
     import datetime
+    import uuid
+
     adrs = parse_dir(root)
     policy = load_policy(root)
-    if adrs and all(adr.num < 0 for adr in adrs.values()) and policy.id_namespace:
-        next_num = None  # UUID-keyed corpus: ids derive from the policy namespace
+    # Id scheme is decided by declaration, not inferred from the files: a policy node
+    # parses as an integer-numbered node (0000-policy.md -> ADR-0), so inference misfires.
+    namespace: uuid.UUID | None = None
+    if policy.id_namespace:
+        try:
+            namespace = uuid.UUID(policy.id_namespace)
+        except ValueError:
+            return {
+                "ok": False,
+                "error": f"policy {policy.source}: id_namespace {policy.id_namespace!r} is not a UUID",
+            }
+    elif any(_UUID.match(adr.id) for adr in adrs.values()):
+        return {
+            "ok": False,
+            "error": "corpus contains UUID-keyed ADRs but its policy declares no id_namespace; "
+            "declare one so new ids derive from it instead of starting an integer sequence",
+        }
+
+    next_num: int | None
+    if namespace is not None:
+        next_num = None
     else:
-        max_num = max([adr.num for adr in adrs.values()] + [0])
-        next_num = max_num + 1
+        next_num = max([adr.num for adr in adrs.values()] + [0]) + 1
 
     related_ids: list[str] = []
     for r in related or []:
@@ -299,10 +335,20 @@ def propose(
         if cid not in related_ids:
             related_ids.append(cid)
 
+    status = status.strip().lower()
+    if not _STATUS.fullmatch(status):
+        return {"ok": False, "error": f"status must be a single keyword such as 'proposed', got {status!r}"}
     slug = slugify(title)
-    if next_num is None:
-        import uuid as _uuid
-        new_id = str(_uuid.uuid5(_uuid.UUID(policy.id_namespace), slug))
+    if not slug:
+        return {"ok": False, "error": f"title {title!r} has no letters or digits to build a file name from"}
+    if namespace is not None:
+        new_id = str(uuid.uuid5(namespace, slug))
+        if new_id in adrs:
+            return {
+                "ok": False,
+                "error": f"{new_id} (uuid5 of slug {slug!r}) already exists in {adrs[new_id].path.name}; "
+                "titles must be unique in a UUID-keyed corpus",
+            }
         filename = f"{new_id}.md"
     else:
         new_id = f"ADR-{next_num}"
@@ -326,8 +372,8 @@ def propose(
         "type": "adr",
         "title": title,
         "description": " ".join(description.split()) or _first_sentence(context) or f"{TODO_MARKER}: one-sentence description",
-        "status": status.strip().lower(),
-        "aliases": [slug] if next_num is None else [f"ADR-{next_num}", f"ADR-{str(next_num).zfill(padding)}"],
+        "status": status,
+        "aliases": [slug] if next_num is None else list(dict.fromkeys([new_id, f"ADR-{str(next_num).zfill(padding)}"])),
         "tags": [t.strip().lower() for t in tags or [] if t.strip()],
         "code_paths": [p.strip() for p in code_paths or [] if p.strip()],
         "timestamp": datetime.date.today().isoformat(),
@@ -354,7 +400,8 @@ def propose(
 {decision.strip() or f"{TODO_MARKER}: state the chosen option and why."}
 """
     if related_ids:
-        body += "\n## Related\n\n" + ", ".join(f"[[{r}]]" for r in related_ids) + "\n"
+        # [[stem|id]]: Obsidian resolves the file name, whatever aliases the target declares.
+        body += "\n## Related\n\n" + ", ".join(f"[[{adrs[r].path.stem}|{r}]]" for r in related_ids) + "\n"
 
     file_path.write_text(_scaffold_frontmatter(meta) + "\n" + body, encoding="utf-8")
     return {

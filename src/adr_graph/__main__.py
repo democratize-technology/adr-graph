@@ -82,18 +82,34 @@ def _cli(argv: list[str]) -> int:
             rest.pop(idx + 1)
         rest.pop(idx)
 
+    missing_values: list[str] = []
+    repeated: list[str] = []
+
     def _pop_opt(name: str) -> str:
+        if name not in rest:
+            return ""
+        i = rest.index(name)
+        if i + 1 >= len(rest) or rest[i + 1].startswith("--"):
+            missing_values.append(name)
+            del rest[i]
+            return ""
+        val = rest[i + 1]
+        del rest[i : i + 2]
         if name in rest:
-            i = rest.index(name)
-            val = rest[i + 1] if i + 1 < len(rest) else ""
-            del rest[i : i + 2]
-            return val
-        return ""
+            # a second copy left behind would be read as positional CONTEXT/ROOT
+            repeated.append(name)
+        return val
 
     description_opt = _pop_opt("--description")
     decision_opt = _pop_opt("--decision")
     related_opt = [x.strip() for x in _pop_opt("--related").split(",") if x.strip()]
     code_paths_opt = [x.strip() for x in _pop_opt("--code-paths").split(",") if x.strip()]
+    if missing_values:
+        sys.stderr.write(f"Error: option(s) given without a value: {', '.join(missing_values)}\n")
+        return 2
+    if repeated:
+        sys.stderr.write(f"Error: option(s) given more than once: {', '.join(repeated)}\n")
+        return 2
 
     root_arg = None
     if "--root" in rest:

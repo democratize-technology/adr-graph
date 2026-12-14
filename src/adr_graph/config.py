@@ -76,9 +76,10 @@ class Policy:
     # validation reports every cross-root reference as broken — a validator that
     # cannot say "outside my root" says "missing" instead.
     sibling_roots: tuple[str, ...] = ()
-    # uuid5 namespace for UUID-keyed corpora: `propose` derives a new ADR's id
-    # as uuid5(id_namespace, slug) when the corpus contains no integer ids.
-    # Empty means the corpus is integer-keyed (the historical default).
+    # uuid5 namespace for UUID-keyed corpora. When set, `propose` derives every
+    # new ADR's id as uuid5(id_namespace, slug); it must parse as a UUID. Empty
+    # means the corpus is integer-keyed (the historical default), and `propose`
+    # refuses to run on a corpus that already holds UUID-keyed ADRs.
     id_namespace: str = ""
     source: str = "defaults"
 
