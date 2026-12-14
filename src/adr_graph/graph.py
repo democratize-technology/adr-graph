@@ -222,10 +222,16 @@ class Graph:
         }
 
     def dark_nodes(self) -> list[tuple[str, str, str]]:
-        """Returns list of (adr_id, raw_ref, intended_id) for unresolvable references that match a known alias,
-        plain text references that are unlinked but map to an ID, or completely unresolved dead links.
-        This also flags 'ghost nodes' where a link uses a string that canon() resolves but Obsidian does not
-        (e.g., missing alias or wrong filename)."""
+        """Returns (adr_id, reference, resolves_to) for LINKS that Obsidian cannot resolve.
+
+        A "dark" link is a wikilink or markdown link whose text canonicalises to an ADR id
+        (or to nothing) but does not match any file name or alias exactly, so the vault
+        shows it as an unresolved link although this tool resolves it. `resolves_to` is the
+        ADR the tool resolved it to, or "unresolved" when it matches no ADR.
+
+        Plain-text mentions are NOT links and never appear here; see `unlinked_mentions`
+        and `foreign_mentions`.
+        """
         alias_map = {}
         for nid, adr in self.adrs.items():
             for a in adr.aliases:
@@ -234,37 +240,29 @@ class Graph:
         dark = []
         from .parser import canon, _FILENUM
         for nid, adr in self.adrs.items():
-            # Check raw_refs for any unresolved links
             for raw in adr.raw_refs:
-                # Skip absolute links
                 if raw.startswith(("http://", "https://", "file://", "mailto:", "#")):
                     continue
-                
-                # raw might be from a markdown link like 'href' or wikilink 'target|display'
-                # parser.py extracts href directly for MD links, and contents for wikilinks
+                # raw is a markdown href or the contents of a wikilink ('target|display')
                 text_to_check = raw.split("|")[0].strip()
-                
                 c = canon(raw)
                 m = _FILENUM.match(text_to_check)
-                
-                # Check if it resolves perfectly in Obsidian
-                # Obsidian resolves if text_to_check == stem OR text_to_check in aliases
-                resolved_in_obsidian = False
+
                 intended_id = None
-                
                 if c and c in self.adrs:
                     intended_id = c
                 elif m and f"ADR-{int(m.group(1))}" in self.adrs:
                     intended_id = f"ADR-{int(m.group(1))}"
-                    
+
+                resolved_in_obsidian = False
                 if intended_id:
                     target_adr = self.adrs[intended_id]
                     clean_text = text_to_check.split("/")[-1]
-                    if (clean_text == target_adr.path.stem or 
-                        clean_text == target_adr.path.name or 
+                    if (clean_text == target_adr.path.stem or
+                        clean_text == target_adr.path.name or
                         text_to_check in target_adr.aliases):
                         resolved_in_obsidian = True
-                        
+
                 if not resolved_in_obsidian:
                     if text_to_check in alias_map:
                         dark.append((nid, raw, alias_map[text_to_check]))
@@ -272,18 +270,56 @@ class Graph:
                         dark.append((nid, raw, intended_id))
                     elif "adr" in raw.lower():
                         dark.append((nid, raw, "unresolved"))
-            
-            # Check unlinked_refs (plain text mentions)
+        return sorted(set(dark))
+
+    def unlinked_mentions(self) -> list[tuple[str, str, str]]:
+        """Returns (adr_id, mention, target_id): plain-text mentions of an ADR in this corpus
+        that the mentioning ADR has no edge to (no wikilink, no frontmatter relation).
+
+        A signal, not a defect: the prose is accurate, it just draws no edge in the graph.
+        A mention of an ADR the document already links elsewhere is redundant and silent.
+        """
+        from .parser import canon
+        out = []
+        for nid, adr in self.adrs.items():
             for raw in adr.unlinked_refs:
                 c = canon(raw)
-                if c and c != nid:
-                    if c in self.adrs:
-                        # It's an unlinked reference to a valid ADR
-                        dark.append((nid, raw, c))
-                    else:
-                        # It's an unlinked reference to a non-existent ADR
-                        dark.append((nid, raw, "unresolved"))
-        return sorted(list(set(dark)))
+                if c and c != nid and c in self.adrs and c not in self.out[nid]:
+                    out.append((nid, raw, c))
+        return sorted(set(out), key=lambda t: (self._k(t[0]), self._k(t[2]), t[1]))
+
+    def foreign_mentions(self) -> list[tuple[str, str, str]]:
+        """Returns (adr_id, mention, where): plain-text ADR ids that are not in this corpus.
+
+        `where` is "declared sibling root" when the id resolves in a configured sibling root,
+        otherwise "not in this corpus". The tool cannot tell a platform/other-repo ADR from a
+        typo, so this is a signal for the reader, never a defect. Wikilinks to missing ADRs
+        are still reported as broken_dead_links.
+        """
+        from .parser import canon
+        out = []
+        for nid, adr in self.adrs.items():
+            for raw in adr.unlinked_refs:
+                c = canon(raw)
+                if c and c != nid and c not in self.adrs:
+                    where = "declared sibling root" if c in self.sibling_ids else "not in this corpus"
+                    out.append((nid, raw, where))
+        return sorted(set(out), key=lambda t: (self._k(t[0]), t[1]))
+
+    def scaffold_todos(self) -> tuple[list[dict], list[dict]]:
+        """Returns (in_progress_signals, unfilled_defects) for `TODO(adr-graph)` scaffold markers.
+
+        `propose_adr` writes the marker for every section it was not given. An ADR still in a
+        seed status (policy.seed_statuses, default proposed/draft/seed) is work in progress: a
+        signal. Any other status with markers left is a decision shipped as a template: a defect.
+        """
+        signals, defects = [], []
+        for nid, adr in self.adrs.items():
+            if adr.todo_markers:
+                row = {"adr": nid, "status": adr.status, "markers": adr.todo_markers}
+                (signals if adr.status in self.policy.seed_statuses else defects).append(row)
+        key = lambda r: self._k(r["adr"])  # noqa: E731
+        return sorted(signals, key=key), sorted(defects, key=key)
 
     def cross_repo_bleeds(self) -> list[tuple[str, str]]:
         """Returns list of (adr_id, raw_ref) where a wikilink points outside the vault, or is nested inside an external markdown link."""
@@ -316,7 +352,10 @@ class Graph:
         recip = self.reciprocity_breaks()
         okf_viol = self.okf_violations()
         dark = self.dark_nodes()
+        unlinked = self.unlinked_mentions()
+        foreign = self.foreign_mentions()
         bleeds = self.cross_repo_bleeds()
+        todo_wip, todo_unfilled = self.scaffold_todos()
         scoped, undischarged = self.subject_scopes()
         connected = sum(1 for nid in self.adrs if self.out[nid] or self.inn[nid])
         ok = (
@@ -325,6 +364,7 @@ class Graph:
             and not okf_viol
             and not dark
             and not bleeds
+            and not todo_unfilled
             and not undischarged
             and (not self.policy.disallow_singletons or not suspect)
         )
@@ -343,15 +383,37 @@ class Graph:
                 "reciprocity_breaks": [{"a": a, "b": b, "detail": d} for a, b, d in recip],
                 "okf_violations": [{"adr": a, "detail": d} for a, d in okf_viol],
                 "orphan_suspects": suspect,
-                "dark_nodes": [{"adr": a, "raw_ref": r, "intended_id": i} for a, r, i in dark],
+                "dark_nodes": [
+                    {
+                        "adr": a,
+                        "reference": r,
+                        "resolves_to": i,
+                        "detail": (
+                            f"link '{r}' matches no ADR"
+                            if i == "unresolved"
+                            else f"link '{r}' resolves to {i} here, but is not that file's name or an alias, so Obsidian shows it unresolved"
+                        ),
+                    }
+                    for a, r, i in dark
+                ],
                 "cross_repo_bleeds": [{"adr": a, "raw_ref": r} for a, r in bleeds],
                 "undischarged_scopes": undischarged,
+                "unfilled_scaffolds": todo_unfilled,
             },
             "signals": {
                 "intentional_singletons": intentional,
                 "planned_forward_refs": [{"from": s, "to": t} for s, t in planned],
                 "discharged_scopes": scoped,
                 "cross_root_refs": [{"from": s, "to": t} for s, t in self.cross_root_refs()],
+                "scaffold_todos_in_progress": todo_wip,
+                "unlinked_mentions": [
+                    {"adr": a, "mention": m, "target": t, "detail": f"{a} names {t} in prose but has no link or related entry to it"}
+                    for a, m, t in unlinked
+                ],
+                "foreign_mentions": [
+                    {"adr": a, "mention": m, "where": w, "detail": f"{a} names {m} in prose; {w} (other repo or typo)"}
+                    for a, m, w in foreign
+                ],
             },
         }
 

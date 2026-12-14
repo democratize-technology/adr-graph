@@ -23,20 +23,26 @@ import yaml
 
 _NUM = re.compile(r"ADR-0*(\d+)", re.I)
 _FILENUM = re.compile(r"^0*(\d+)\b")
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 _WIKI = re.compile(r"\[\[([^\[\]]+)\]\]")
 _MDLINK = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 _FM_SPLIT = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.S)
 
 
 def canon(text: object) -> str | None:
-    """Normalise any reference to a canonical 'ADR-<int>' id (drops zero padding)."""
+    """Normalise any reference to a canonical id: 'ADR-<int>' (zero padding
+    dropped) or a bare UUID, which corpora may use instead of integers."""
     if text is None:
         return None
     s = str(text).strip()
     if s.isdigit():
         return f"ADR-{int(s)}"
     m = _NUM.search(s)
-    return f"ADR-{int(m.group(1))}" if m else None
+    if m:
+        return f"ADR-{int(m.group(1))}"
+    if _UUID.match(s):
+        return s.lower()
+    return None
 
 
 def _canon_from_href(href: str) -> tuple[str | None, bool]:
@@ -68,6 +74,7 @@ class ADR:
     aliases: list[str] = field(default_factory=list)
     raw_refs: set[str] = field(default_factory=set)
     unlinked_refs: set[str] = field(default_factory=set)
+    todo_markers: int = 0      # count of `TODO(adr-graph)` scaffold markers left in the file
     fm: dict[str, list[str]] = field(default_factory=dict)  # typed edges -> [ids]
     fm_cross: set[str] = field(default_factory=set)
     body_refs: set[str] = field(default_factory=set)
@@ -117,6 +124,7 @@ def parse_file(path: Path, log_cb: callable[[str, str], None] | None = None) -> 
     num = int(nid.split("-")[1]) if nid.startswith("ADR-") and nid.split("-")[1].isdigit() else -1
 
     adr = ADR(id=nid, num=num, path=path)
+    adr.todo_markers = text.count("TODO(adr-graph)")
     adr.unparseable_yaml = unparseable
     adr.raw_fm = meta
     adr.title = str(meta.get("title") or path.stem)

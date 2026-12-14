@@ -42,9 +42,13 @@ def format_validate(res: dict[str, Any]) -> ToolResult:
             for x in defects["orphan_suspects"]:
                 md += f"- `{x}`\n"
         if defects.get("dark_nodes"):
-            md += "\n**Dark Nodes:**\n"
+            md += "\n**Unresolved-in-Obsidian Links (dark nodes):**\n"
             for x in defects["dark_nodes"]:
-                md += f"- `{x['adr']}`: Mentions `{x['raw_ref']}` but intended `{x['intended_id']}`\n"
+                md += f"- `{x['adr']}`: {x['detail']}\n"
+        if defects.get("unfilled_scaffolds"):
+            md += "\n**Unfilled Scaffolds (`TODO(adr-graph)` left in a non-seed ADR):**\n"
+            for x in defects["unfilled_scaffolds"]:
+                md += f"- `{x['adr']}` ({x['status'] or 'no status'}): {x['markers']} marker(s)\n"
         if defects.get("cross_repo_bleeds"):
             md += "\n**Cross-Repo Bleeds:**\n"
             for x in defects["cross_repo_bleeds"]:
@@ -57,6 +61,18 @@ def format_validate(res: dict[str, Any]) -> ToolResult:
                 md += f"- `{x['adr']}`: `subject_scope: {x['scope']}` but `discharged_by` is {got}\n"
 
     signals = res.get("signals", {})
+    if signals.get("scaffold_todos_in_progress"):
+        md += "\n#### Scaffolds in progress (`TODO(adr-graph)` in a seed-status ADR)\n"
+        for x in signals["scaffold_todos_in_progress"]:
+            md += f"- `{x['adr']}` ({x['status']}): {x['markers']} marker(s)\n"
+    if signals.get("unlinked_mentions"):
+        md += "\n#### Unlinked mentions (prose names an ADR but draws no edge)\n"
+        for x in signals["unlinked_mentions"]:
+            md += f"- `{x['adr']}` -> `{x['target']}` (as `{x['mention']}`)\n"
+    if signals.get("foreign_mentions"):
+        md += "\n#### Foreign mentions (ADR id not in this corpus)\n"
+        for x in signals["foreign_mentions"]:
+            md += f"- `{x['adr']}`: `{x['mention']}` ({x['where']})\n"
     if signals.get("discharged_scopes"):
         md += "\n#### 🟢 Discharged Subject Scopes\n"
         for x in signals["discharged_scopes"]:
@@ -83,7 +99,7 @@ def format_validate(res: dict[str, Any]) -> ToolResult:
     dark_nodes = res["defects"].get("dark_nodes", []) or []
     cross_bleeds = res["defects"].get("cross_repo_bleeds", []) or []
     
-    total_defects = len(broken_links) + len(rec_breaks) + len(okf_viols) + len(orphans) + len(dark_nodes) + len(cross_bleeds)
+    total_defects = len(broken_links) + len(rec_breaks) + len(okf_viols) + len(orphans) + len(dark_nodes) + len(cross_bleeds) + len(res["defects"].get("unfilled_scaffolds", []) or [])
     
     with PrefabApp(title="ADR Validation Dashboard") as app:
         with c.Column(gap=4, css_class="p-6"):
@@ -146,12 +162,13 @@ def format_validate(res: dict[str, Any]) -> ToolResult:
                                 rows=[{"adr": o} for o in orphans]
                             )
                     if dark_nodes:
-                        with c.Tab(value="dark_nodes", title=f"Dark Nodes ({len(dark_nodes)})"):
+                        with c.Tab(value="dark_nodes", title=f"Unresolved Links ({len(dark_nodes)})"):
                             c.DataTable(
                                 columns=[
                                     c.DataTableColumn(key="adr", header="ADR", sortable=True),
-                                    c.DataTableColumn(key="raw_ref", header="Raw Reference"),
-                                    c.DataTableColumn(key="intended_id", header="Intended ID"),
+                                    c.DataTableColumn(key="reference", header="Link"),
+                                    c.DataTableColumn(key="resolves_to", header="Resolves To"),
+                                    c.DataTableColumn(key="detail", header="Detail"),
                                 ],
                                 rows=dark_nodes
                             )

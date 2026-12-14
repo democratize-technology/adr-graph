@@ -36,9 +36,12 @@ dispositioned as either an **intentional frontier** (a decision you'll connect l
 | Dead link | target listed in the node's `planned:` / `forward_refs:` | undeclared reference to a missing ADR |
 | Subject scope | `subject_scope:` outside the tree **and** `discharged_by:` says how it is observed | `subject_scope:` outside the tree with no declared discharge |
 | Cross-root ref | target resolves in a root listed in `sibling_roots:` | target resolves nowhere |
+| Plain-prose `ADR-N` mention | always a signal: `unlinked_mentions` (ADR is in this corpus, but no link/`related` edge from the mentioner) or `foreign_mentions` (not in this corpus: other repo, sibling root, or typo) | never a defect; prose draws no edge. A *wikilink* to a missing ADR is still a dead link |
+| Dark link | n/a | wikilink/markdown link that resolves here but matches no file name or alias, so Obsidian shows it unresolved (`dark_nodes`) |
+| Scaffold TODO | `TODO(adr-graph)` marker in a `proposed`/`draft`/`seed` ADR | marker left in any other status (`unfilled_scaffolds`) |
 
 `validate` returns `ok: false` on genuine rot — orphan singletons (by default), undeclared dead links,
-broken reciprocity, OKF violations (missing `type` field), or undischarged subject scopes.
+broken reciprocity, OKF violations (missing `type` field), undischarged subject scopes, dark links, or unfilled scaffolds. `related` is not required to be mirrored by the target (only `supersedes`/`superseded_by` are reciprocal).
 When a corpus policy sets `disallow_singletons: false` (or configures `seed_statuses`), intentional
 singletons are excused as signals rather than failures.
 
@@ -168,7 +171,7 @@ Tools:
 * `rename(old, new, dry_run?, root?)`: Renumber/rename ADR and update all references.
 * `drift(root?)`: Disagreements between body links and frontmatter relations.
 * `blast_radius(adr, root?)`: Downstream transitive dependencies.
-* `propose_adr(title, status?, context?, tags?, root?)`: Scaffold a new ADR file.
+* `propose_adr(title, status?, context?, tags?, description?, decision?, related?, code_paths?, root?)`: Scaffold a new ADR file in house OKF shape (quoted title/description, `aliases`, date-only `timestamp`). Unsupplied sections are written as `TODO(adr-graph)` markers that `validate` reports (signal while the ADR is `proposed`/`draft`/`seed`, defect otherwise).
 * `hover_context(file_path, root?)`: Return architectural context for a file path (matches against `code_paths` globs in ADR frontmatter).
 * `migrate_okf(dry_run?, root?)`: Migrate corpus to OKF v0.1 — adds type, converts date→timestamp, synthesizes descriptions, generates `index.md`. Dry-run by default.
 * `audit_diff(files?, git_diff?, root?)`: Actively audit code changes or files against governing ADR invariants (`expect: present`, `expect: absent`).

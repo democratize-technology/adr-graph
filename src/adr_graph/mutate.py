@@ -9,11 +9,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import json
 import re
 import yaml
 
 from .parser import _FILENUM, canon, parse_dir
-from .config import get_ctx_callbacks
+from .config import get_ctx_callbacks, load_policy
 
 _FM_PREFIX = "---\n"
 
@@ -32,7 +33,7 @@ def _load(path: Path) -> tuple[dict, str]:
 
 
 def _write(path: Path, meta: dict, body: str) -> None:
-    fm = yaml.safe_dump(meta, sort_keys=False, default_flow_style=False, allow_unicode=True).strip()
+    fm = yaml.safe_dump(meta, sort_keys=False, default_flow_style=False, allow_unicode=True, width=10**6).strip()
     path.write_text(f"---\n{fm}\n---\n\n{body.lstrip()}", encoding="utf-8")
 
 
@@ -120,10 +121,11 @@ def rename(root: Path, old: str, new: str, dry_run: bool = True) -> dict[str, An
     old_adr = adrs[old_id]
     old_path = old_adr.path
     old_num = old_adr.num
-    new_num = int(new_id.split("-")[1])
+    _seg = new_id.split("-")[1] if "-" in new_id else ""
+    new_num = int(_seg) if _seg.isdigit() else None  # None for UUID-keyed corpora
 
     m = _FILENUM.match(old_path.name)
-    if m:
+    if m and new_num is not None:
         old_num_str = m.group(0)
         new_num_str = str(new_num).zfill(len(old_num_str))
         new_name = old_path.name.replace(old_num_str, new_num_str, 1)
@@ -137,7 +139,11 @@ def rename(root: Path, old: str, new: str, dry_run: bool = True) -> dict[str, An
         return {"ok": False, "error": f"Target file {new_name} already exists"}
 
     changes = []
-    pattern = re.compile(rf"\bADR-0*{old_num}\b", re.I)
+    if new_num is not None:
+        pattern = re.compile(rf"\bADR-0*{old_num}\b", re.I)
+    else:
+        # UUID-keyed corpora: ids are rewritten via stem replacement below.
+        pattern = re.compile(r"(?!)")
 
     def repl(match):
         orig = match.group(0)
@@ -201,67 +207,160 @@ def rename(root: Path, old: str, new: str, dry_run: bool = True) -> dict[str, An
     return {"ok": True, "dry_run": dry_run, "changes": changes}
 
 
-def slugify(text: str) -> str:
+_SLUG_MAX = 60
+TODO_MARKER = "TODO(adr-graph)"
+
+
+def slugify(text: str, max_len: int = _SLUG_MAX) -> str:
     text = text.lower().strip()
     text = re.sub(r"[^\w\s-]", "", text)
-    text = re.sub(r"[\s_-]+", "-", text)
-    return text.strip("-")
+    text = re.sub(r"[\s_-]+", "-", text).strip("-")
+    if len(text) > max_len:
+        cut = text[:max_len]
+        # end on a word boundary unless the first word alone exceeds the cap
+        text = cut.rsplit("-", 1)[0] if "-" in cut and text[max_len] != "-" else cut
+        text = text.strip("-")
+    return text
 
 
-def propose(root: Path, title: str, status: str = "proposed", context: str = "", tags: list[str] | None = None) -> dict[str, Any]:
+def _first_sentence(text: str, max_len: int = 160) -> str:
+    """First sentence of `text`, whitespace-collapsed; cut at a word boundary, never mid-word."""
+    flat = " ".join(text.split())
+    if not flat:
+        return ""
+    m = re.search(r"[.!?](?=\s|$)", flat)
+    sentence = flat[: m.end()] if m else flat
+    if len(sentence) > max_len:
+        sentence = sentence[:max_len].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return sentence
+
+
+def _q(value: str) -> str:
+    """A double-quoted YAML scalar (JSON strings are valid YAML); safe for colons and apostrophes."""
+    return json.dumps(" ".join(value.split()), ensure_ascii=False)
+
+
+def _scaffold_frontmatter(meta: dict) -> str:
+    """Render frontmatter in the corpus house shape: quoted free text, flow aliases, block code_paths."""
+    lines = ["---"]
+    lines.append(f"id: {meta['id']}")
+    lines.append(f"type: {meta['type']}")
+    lines.append(f"title: {_q(meta['title'])}")
+    lines.append(f"description: {_q(meta['description'])}")
+    lines.append(f"status: {meta['status']}")
+    lines.append(f"aliases: [{', '.join(meta['aliases'])}]")
+    if meta.get("tags"):
+        lines.append(f"tags: [{', '.join(_q(t) if not re.fullmatch(r'[\w-]+', t) else t for t in meta['tags'])}]")
+    if meta.get("code_paths"):
+        lines.append("code_paths:")
+        lines.extend(f"  - {_q(p) if not re.fullmatch(r'[\w./-]+', p) else p}" for p in meta["code_paths"])
+    lines.append(f"timestamp: {meta['timestamp']}")
+    if meta.get("related"):
+        lines.append("related:")
+        lines.extend(f"  - {r}" for r in meta["related"])
+    lines.append("---")
+    return "\n".join(lines) + "\n"
+
+
+def propose(
+    root: Path,
+    title: str,
+    status: str = "proposed",
+    context: str = "",
+    tags: list[str] | None = None,
+    description: str = "",
+    decision: str = "",
+    related: list[str] | None = None,
+    code_paths: list[str] | None = None,
+) -> dict[str, Any]:
+    """Scaffold the next ADR in the corpus.
+
+    Anything not supplied is written as a `TODO(adr-graph)` marker, never as plausible-looking
+    placeholder text; `validate` flags the markers (a defect once the ADR leaves seed status).
+    """
     import datetime
     adrs = parse_dir(root)
-    max_num = max([adr.num for adr in adrs.values()] + [0])
-    next_num = max_num + 1
+    policy = load_policy(root)
+    if adrs and all(adr.num < 0 for adr in adrs.values()) and policy.id_namespace:
+        next_num = None  # UUID-keyed corpus: ids derive from the policy namespace
+    else:
+        max_num = max([adr.num for adr in adrs.values()] + [0])
+        next_num = max_num + 1
+
+    related_ids: list[str] = []
+    for r in related or []:
+        cid = canon(r)
+        if not cid:
+            return {"ok": False, "error": f"could not parse related ADR id: {r!r}"}
+        if cid not in adrs:
+            return {"ok": False, "error": f"unknown related ADR: {cid}"}
+        if cid not in related_ids:
+            related_ids.append(cid)
 
     slug = slugify(title)
-    padding = 3
-    for adr in adrs.values():
-        m = _FILENUM.match(adr.path.name)
-        if m:
-            padding = max(padding, len(m.group(0)))
-
-    filename = f"{str(next_num).zfill(padding)}-{slug}.md"
+    if next_num is None:
+        import uuid as _uuid
+        new_id = str(_uuid.uuid5(_uuid.UUID(policy.id_namespace), slug))
+        filename = f"{new_id}.md"
+    else:
+        new_id = f"ADR-{next_num}"
+        padding = 3
+        for adr in adrs.values():
+            m = _FILENUM.match(adr.path.name)
+            if m:
+                padding = max(padding, len(m.group(0)))
+        filename = f"{str(next_num).zfill(padding)}-{slug}.md"
     file_path = root / filename
 
     if file_path.exists():
-        filename = f"{str(next_num).zfill(padding)}-{slug}-{int(datetime.datetime.now().timestamp())}.md"
+        if next_num is None:
+            filename = f"{new_id}-{int(datetime.datetime.now().timestamp())}.md"
+        else:
+            filename = f"{str(next_num).zfill(padding)}-{slug}-{int(datetime.datetime.now().timestamp())}.md"
         file_path = root / filename
 
     meta = {
-        "id": f"ADR-{next_num}",
+        "id": new_id,
         "type": "adr",
         "title": title,
-        "description": context[:160] + ("..." if len(context) > 160 else "") if context else "",
+        "description": " ".join(description.split()) or _first_sentence(context) or f"{TODO_MARKER}: one-sentence description",
         "status": status.strip().lower(),
-        "timestamp": datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat(),
+        "aliases": [slug] if next_num is None else [f"ADR-{next_num}", f"ADR-{str(next_num).zfill(padding)}"],
+        "tags": [t.strip().lower() for t in tags or [] if t.strip()],
+        "code_paths": [p.strip() for p in code_paths or [] if p.strip()],
+        "timestamp": datetime.date.today().isoformat(),
+        "related": related_ids,
     }
-    if tags:
-        meta["tags"] = [t.strip().lower() for t in tags]
 
-    body = f"""# {next_num}. {title}
+    heading = title if next_num is None else f"{next_num}. {title}"
+    body = f"""# {heading}
 
 ## Context and Problem Statement
-{context or "[Describe the context and problem statement here...]"}
+
+{context.strip() or f"{TODO_MARKER}: describe the context and the problem."}
 
 ## Decision Drivers
-* [Driver 1]
-* [Driver 2]
+
+{TODO_MARKER}: list the forces behind this decision.
 
 ## Considered Options
-* [Option 1]
-* [Option 2]
+
+{TODO_MARKER}: list the options weighed.
 
 ## Decision Outcome
-Chosen option: "[Option 1]", because [explanation].
-"""
 
-    _write_okf(file_path, meta, body)
+{decision.strip() or f"{TODO_MARKER}: state the chosen option and why."}
+"""
+    if related_ids:
+        body += "\n## Related\n\n" + ", ".join(f"[[{r}]]" for r in related_ids) + "\n"
+
+    file_path.write_text(_scaffold_frontmatter(meta) + "\n" + body, encoding="utf-8")
     return {
         "ok": True,
-        "adr_id": f"ADR-{next_num}",
+        "adr_id": new_id,
         "filename": filename,
         "path": str(file_path),
+        "todo_sections": body.count(TODO_MARKER) + (1 if TODO_MARKER in meta["description"] else 0),
     }
 
 
@@ -423,7 +522,7 @@ async def remediate_dark_nodes(root: Path, dry_run: bool = True, ctx: Any = None
     from .graph import Graph
     progress_cb, log_cb = get_ctx_callbacks(ctx)
     g = Graph.build(root, progress_cb=progress_cb, log_cb=log_cb)
-    dark = g.dark_nodes()
+    dark = g.dark_nodes() + g.unlinked_mentions()
     
     by_adr = {}
     for nid, raw, intended in dark:

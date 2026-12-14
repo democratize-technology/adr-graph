@@ -76,6 +76,10 @@ class Policy:
     # validation reports every cross-root reference as broken — a validator that
     # cannot say "outside my root" says "missing" instead.
     sibling_roots: tuple[str, ...] = ()
+    # uuid5 namespace for UUID-keyed corpora: `propose` derives a new ADR's id
+    # as uuid5(id_namespace, slug) when the corpus contains no integer ids.
+    # Empty means the corpus is integer-keyed (the historical default).
+    id_namespace: str = ""
     source: str = "defaults"
 
     @property
@@ -137,6 +141,7 @@ def load_policy(root: Path) -> Policy:
             ),
             discharge_forms=_as_frozenset(meta.get("discharge_forms"), DEFAULT_DISCHARGE_FORMS),
             sibling_roots=_as_paths(meta.get("sibling_roots")),
+            id_namespace=str(meta.get("id_namespace") or "").strip().lower(),
             source=path.name,
         )
     return Policy()

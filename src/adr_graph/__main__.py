@@ -16,7 +16,7 @@ With a subcommand, acts as a CLI (handy as a CI gate) — same logic, no MCP run
   adr-graph set-status ADR STATUS [ROOT]
   adr-graph rename OLD NEW [--apply] [ROOT]
   adr-graph drift [ROOT]
-  adr-graph propose TITLE [CONTEXT] [--tags tag1,tag2,...] [ROOT]
+  adr-graph propose TITLE [CONTEXT] [--tags a,b] [--description S] [--decision S] [--related ADR-1,ADR-2] [--code-paths p1,p2] [ROOT]
   adr-graph migrate-okf [ROOT]
   adr-graph okf-conformance [ROOT]                         # OKF v0.1 conformance report
   adr-graph audit [FILES...]                               # verify code changes against governing ADR invariants
@@ -81,6 +81,19 @@ def _cli(argv: list[str]) -> int:
             tags_list = [t.strip() for t in rest[idx + 1].split(",")]
             rest.pop(idx + 1)
         rest.pop(idx)
+
+    def _pop_opt(name: str) -> str:
+        if name in rest:
+            i = rest.index(name)
+            val = rest[i + 1] if i + 1 < len(rest) else ""
+            del rest[i : i + 2]
+            return val
+        return ""
+
+    description_opt = _pop_opt("--description")
+    decision_opt = _pop_opt("--decision")
+    related_opt = [x.strip() for x in _pop_opt("--related").split(",") if x.strip()]
+    code_paths_opt = [x.strip() for x in _pop_opt("--code-paths").split(",") if x.strip()]
 
     root_arg = None
     if "--root" in rest:
@@ -254,13 +267,14 @@ def _cli(argv: list[str]) -> int:
         return 0
     if cmd in ("propose", "propose-adr"):
         if not rest:
-            sys.stderr.write("Error: missing TITLE argument\nUsage: adr-graph propose TITLE [CONTEXT] [--tags tag1,tag2,...] [ROOT]\n")
+            sys.stderr.write("Error: missing TITLE argument\nUsage: adr-graph propose TITLE [CONTEXT] [--tags a,b] [--description S] [--decision S] [--related ADR-1,ADR-2] [--code-paths p1,p2] [ROOT]\n")
             return 2
         title = rest[0]
         context = rest[1] if len(rest) > 1 else ""
         root = rest[2] if len(rest) > 2 else None
         from . import mutate
-        _emit(mutate.propose(resolve_root(root), title, status="proposed", context=context, tags=tags_list))
+        _emit(mutate.propose(resolve_root(root), title, status="proposed", context=context, tags=tags_list,
+                               description=description_opt, decision=decision_opt, related=related_opt, code_paths=code_paths_opt))
         return 0
     if cmd == "okf-conformance":
         root = rest[0] if rest else None

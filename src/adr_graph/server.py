@@ -365,11 +365,19 @@ async def propose_adr(
     status: str = "proposed",
     context: str = "",
     tags: list[str] | None = None,
+    description: str = "",
+    decision: str = "",
+    related: list[str] | None = None,
+    code_paths: list[str] | None = None,
     ctx: Context = CurrentContext(),
     g: Graph = Depends(get_graph),
     root: Path = Depends(get_root)
 ) -> ToolResult:
-    """Scaffold a new ADR file in the corpus with the next available ID. Returns self-navigable Markdown containing JSON-LD."""
+    """Scaffold a new ADR file in the corpus with the next available ID. Returns self-navigable Markdown containing JSON-LD.
+
+    `description` is the one-sentence frontmatter summary (defaults to the first sentence of `context`);
+    `decision` fills Decision Outcome; `related` (ADR ids) and `code_paths` fill frontmatter and a Related
+    section. Anything not supplied is written as a `TODO(adr-graph)` marker, which `validate` flags."""
     if not title:
         result = await ctx.elicit(
             message="Enter the title for the new ADR:",
@@ -396,7 +404,7 @@ async def propose_adr(
             elif result.action == "cancel":
                 return format_mutation({"ok": False, "error": "ADR proposal cancelled."}, "Propose ADR", "Scaffold new ADR.")
 
-    res = mutate.propose(root, title, status, context, tags)
+    res = mutate.propose(root, title, status, context, tags, description, decision, related, code_paths)
     return format_mutation(res, "Propose ADR", f"Scaffold new ADR titled '{title}'.")
 
 
