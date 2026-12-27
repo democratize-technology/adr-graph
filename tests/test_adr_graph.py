@@ -474,6 +474,42 @@ def test_graph_caching(corpus):
     assert g1 is not g3  # Cache should have invalidated and rebuilt
 
 
+def test_graph_cache_sees_deleted_catalog(tmp_path: Path):
+    """An older catalog deletion misses the cache even when max mtime does not move."""
+    import os
+
+    from adr_graph.server import _graph
+
+    _clean_pair(tmp_path)
+    top, nested = _plant_catalogs(tmp_path)
+    older = (tmp_path / "001-one.md").stat().st_mtime - 100
+    os.utime(top, (older, older))
+    os.utime(nested, (older, older))
+
+    def max_mtime_ns() -> int:
+        return max(p.stat().st_mtime_ns for p in tmp_path.rglob("*.md"))
+
+    before_max = max_mtime_ns()
+    g_before = asyncio.run(_graph(None, str(tmp_path)))
+    before = g_before.report()
+    assert before["ok"] is False
+    assert {row["path"] for row in before["defects"]["catalog_index"]} == {"index.md", "sub/Index.md"}
+
+    result = asyncio.run(mutate.migrate_okf(tmp_path, dry_run=False))
+    assert result["ok"] is True
+    assert not top.exists() and not nested.exists()
+    assert max_mtime_ns() == before_max
+
+    g_after = asyncio.run(_graph(None, str(tmp_path)))
+    assert g_after is not g_before
+    after = g_after.report()
+    assert after["ok"] is True
+    assert after["defects"]["catalog_index"] == []
+    fresh = Graph.build(tmp_path).report()
+    assert fresh["ok"] is True
+    assert fresh["defects"]["catalog_index"] == []
+
+
 def test_cli_missing_args():
     from adr_graph.__main__ import _cli
     assert _cli(["neighbors"]) == 2

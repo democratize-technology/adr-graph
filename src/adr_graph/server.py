@@ -117,14 +117,26 @@ class ADRProvider(Provider):
 
 mcp.add_provider(ADRProvider())
 
-_GRAPH_CACHE: dict[Path, tuple[Graph, float]] = {}
+# Path plus mtime. Max mtime alone does not change when an older file is deleted,
+# so the cache would keep a graph that still names that file.
+_DirState = tuple[tuple[str, int], ...]
+_GRAPH_CACHE: dict[Path, tuple[Graph, _DirState]] = {}
 
 
-def _get_dir_state(root: Path) -> float:
-    md_files = list(root.rglob("*.md"))
-    if not md_files:
-        return 0.0
-    return max(f.stat().st_mtime for f in md_files)
+def _get_dir_state(root: Path) -> _DirState:
+    entries: list[tuple[str, int]] = []
+    try:
+        paths = list(root.rglob("*.md"))
+    except OSError:
+        return ()
+    for path in paths:
+        try:
+            rel = path.relative_to(root).as_posix()
+            mtime_ns = path.stat().st_mtime_ns
+        except (OSError, ValueError):
+            continue
+        entries.append((rel, mtime_ns))
+    return tuple(sorted(entries))
 
 
 async def _graph(ctx: Context | None, root_path: str | Path | None) -> Graph:
