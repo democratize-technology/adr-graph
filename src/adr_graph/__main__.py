@@ -29,9 +29,9 @@ With a subcommand, acts as a CLI (handy as a CI gate) — same logic, no MCP run
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
-import asyncio
 
 from .config import resolve_root
 from .graph import Graph, canonify

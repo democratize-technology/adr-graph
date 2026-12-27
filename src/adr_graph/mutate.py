@@ -7,14 +7,14 @@ sides of the edge, so a reciprocity break can never be introduced by the tool.
 from __future__ import annotations
 
 import difflib
+import re
 from pathlib import Path
 from typing import Any
 
-import re
 import yaml
 
-from .parser import _FILENUM, _UUID, canon, parse_dir
 from .config import get_ctx_callbacks, load_policy
+from .parser import _FILENUM, _UUID, canon, parse_dir
 
 _FM_PREFIX = "---\n"
 _PREFIXED_CROSS_REF = re.compile(
@@ -85,9 +85,7 @@ def _load(path: Path) -> tuple[dict, str]:
         meta = yaml.safe_load(text[len(_FM_PREFIX) : end]) or {}
         if not isinstance(meta, dict):
             raise ValueError(f"YAML frontmatter in {path} is not a mapping")
-        body = text[end + 4 :]
-        if body.startswith("\n"):
-            body = body[1:]
+        body = text[end + 4 :].removeprefix("\n")
         return meta, body
     return {}, text
 

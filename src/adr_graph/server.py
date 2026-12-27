@@ -6,51 +6,54 @@ Every tool resolves the ADR root the same way (explicit arg > ADR_GRAPH_ROOT env
 
 from __future__ import annotations
 
+import json
+from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
-from pathlib import Path
-
-from collections.abc import Sequence
-import json
-from fastmcp import FastMCP, Context
-from fastmcp.server.providers import Provider
-from fastmcp.server.transforms import ResourcesAsTools, PromptsAsTools
+from fastmcp import Context, FastMCP
+from fastmcp.dependencies import CurrentContext, Depends
 from fastmcp.resources import Resource
-from fastmcp.dependencies import Depends, CurrentContext
+from fastmcp.server.providers import Provider
+from fastmcp.server.transforms import PromptsAsTools, ResourcesAsTools
 from fastmcp.tools.base import ToolResult
 
-
 from . import mutate
+from .auditor import audit_diff as run_audit_diff
+from .auditor import task_briefing as run_task_briefing
 from .config import async_resolve_root, get_ctx_callbacks
-from .exports import render
-from .graph import Graph, canonify
-from .markdown_ld_renderer import render_response
-from .formatters import (
-    format_validate,
-    format_okf_conformance,
-    format_singletons,
-    format_dead_links,
-    format_reciprocity,
-    format_neighbors,
-    format_read,
-    format_list,
-    format_search,
-    format_path,
-    format_drift,
-    format_blast_radius,
-    format_mutation,
-    format_audit_diff,
-    format_task_briefing,
-    format_coverage,
-    format_scaffold_invariants,
-)
-from .auditor import audit_diff as run_audit_diff, task_briefing as run_task_briefing
 from .coverage import (
     calculate_coverage as run_coverage,
-    scaffold_invariants as run_scaffold_invariants,
+)
+from .coverage import (
     install_git_hook as run_install_hook,
 )
- 
+from .coverage import (
+    scaffold_invariants as run_scaffold_invariants,
+)
+from .exports import render
+from .formatters import (
+    format_audit_diff,
+    format_blast_radius,
+    format_coverage,
+    format_dead_links,
+    format_drift,
+    format_list,
+    format_mutation,
+    format_neighbors,
+    format_okf_conformance,
+    format_path,
+    format_read,
+    format_reciprocity,
+    format_scaffold_invariants,
+    format_search,
+    format_singletons,
+    format_task_briefing,
+    format_validate,
+)
+from .graph import Graph, canonify
+from .markdown_ld_renderer import render_response
+
 mcp = FastMCP("adr-graph", list_page_size=50)
 
 mcp.add_transform(ResourcesAsTools(mcp))
@@ -60,7 +63,7 @@ class ADRProvider(Provider):
     async def _list_resources(self) -> Sequence[Resource]:
         try:
             g = await _graph(None, None)
-        except Exception:
+        except Exception:  # noqa: BLE001 — a corpus that cannot be read yields no resources
             return []
         resources = []
         for a in g.adrs.values():
@@ -82,7 +85,7 @@ class ADRProvider(Provider):
     async def _get_resource(self, uri: str, version: Any = None) -> Resource | None:
         try:
             g = await _graph(None, None)
-        except Exception:
+        except Exception:  # noqa: BLE001 — a corpus that cannot be read yields no resource
             return None
         if uri.startswith("adr://"):
             adr_id = uri[len("adr://"):]
@@ -206,11 +209,10 @@ async def export(fmt: str = "json", g: Graph = Depends(get_graph)) -> Any:
     res = render(g, fmt)
     if fmt.lower() == "mermaid":
         from prefab_ui.app import PrefabApp
-        from prefab_ui.components import Mermaid, Column, Heading
-        with PrefabApp(title="ADR Graph Visualization") as app:
-            with Column(gap=4, css_class="p-6"):
-                Heading("Architecture Decision Graph Map", level=2)
-                Mermaid(chart=res)
+        from prefab_ui.components import Column, Heading, Mermaid
+        with PrefabApp(title="ADR Graph Visualization") as app, Column(gap=4, css_class="p-6"):
+            Heading("Architecture Decision Graph Map", level=2)
+            Mermaid(chart=res)
         return ToolResult(
             content=f"```mermaid\n{res}\n```",
             structured_content=app
@@ -392,7 +394,7 @@ async def propose_adr(
             return format_mutation({"ok": False, "error": "ADR proposal cancelled."}, "Propose ADR", "Scaffold new ADR.")
 
     if tags is None:
-        existing_tags = sorted(list({t for a in g.adrs.values() for t in a.tags if t}))
+        existing_tags = sorted({t for a in g.adrs.values() for t in a.tags if t})
         if existing_tags:
             result = await ctx.elicit(
                 message="Select tags for the new ADR (optional):",
@@ -566,7 +568,7 @@ async def review_adr(adr_id: str, g: Graph = Depends(get_graph)) -> str:
     
     adr = g.adrs[a]
     from .mutate import _load
-    meta, body = _load(adr.path)
+    _meta, body = _load(adr.path)
     
     neighbors = g.neighbors(a, depth=1)
     blast = g.blast_radius(a)

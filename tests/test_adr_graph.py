@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-
 import textwrap
 from pathlib import Path
 
@@ -295,7 +294,7 @@ def test_sibling_root_refs_are_signal_not_defect(tmp_path: Path):
     )
     g = Graph.build(root)
     assert "ADR-1360" in g.sibling_ids
-    planned, broken = g.dead_links()
+    _planned, broken = g.dead_links()
     assert ("ADR-1", "ADR-1360") not in broken          # resolves in the sibling root
     assert ("ADR-1", "ADR-7777") in broken              # resolves nowhere — still rot
     assert ("ADR-1", "ADR-1360") in g.cross_root_refs()
@@ -459,8 +458,9 @@ def test_blast_radius(corpus):
 
 
 def test_graph_caching(corpus):
-    from adr_graph.server import _graph
     import asyncio
+
+    from adr_graph.server import _graph
     g1 = asyncio.run(_graph(None, str(corpus)))
     g2 = asyncio.run(_graph(None, str(corpus)))
     assert g1 is g2  # Should return cached instance
@@ -493,8 +493,9 @@ def test_hover_context(corpus):
         encoding="utf-8"
     )
     
-    from adr_graph.server import hover_context
     import asyncio
+
+    from adr_graph.server import hover_context
     
     # Test file that matches
     ctx = asyncio.run(hover_context(None, "src/api/auth/login.py", root=str(corpus)))
@@ -883,8 +884,9 @@ async def test_mcp_resources_list(corpus, monkeypatch):
     """Test that the ADRProvider lists resources correctly via the FastMCP client."""
     monkeypatch.setenv("ADR_GRAPH_ROOT", str(corpus))
     
-    from adr_graph.server import mcp
     from fastmcp import Client
+
+    from adr_graph.server import mcp
     
     async with Client(mcp) as client:
         resources = await client.list_resources()

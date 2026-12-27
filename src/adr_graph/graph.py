@@ -49,7 +49,7 @@ def _clean_git_env() -> dict[str, str]:
 
 def _validate_git_ref(ref: str) -> str:
     if not isinstance(ref, str):
-        raise ValueError(f"Invalid baseline git ref: {ref!r}")
+        raise TypeError(f"Invalid baseline git ref: {ref!r}")
     cleaned = ref.strip()
     if (
         not cleaned
@@ -444,13 +444,12 @@ class Graph:
                 # 2. Markdown links that are external/cross-repo but contain wikilinks inside the text
                 for m in re.finditer(r'\[(.*?)\]\(([^)]+)\)', text):
                     link_text, href = m.groups()
-                    if href.startswith('../'): # cross repo
-                        if '[[' in link_text and ']]' in link_text:
-                            bleeds.append((nid, m.group(0)))
-            except Exception:
-                pass
-                        
-        return sorted(list(set(bleeds)))
+                    if href.startswith('../') and '[[' in link_text and ']]' in link_text:
+                        bleeds.append((nid, m.group(0)))
+            except OSError:
+                continue
+
+        return sorted(set(bleeds))
 
     def _report_all(self) -> dict:
         n = len(self.adrs)
@@ -579,6 +578,7 @@ class Graph:
             exists = subprocess.run(
                 ["git", "-C", top, "cat-file", "-e", f"{tree_oid}:{rel.as_posix()}"],
                 capture_output=True,
+                check=False,
                 env=env,
                 timeout=15,
             )
