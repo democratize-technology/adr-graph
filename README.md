@@ -173,7 +173,7 @@ Tools:
 * `blast_radius(adr, root?)`: Downstream transitive dependencies.
 * `propose_adr(title, status?, context?, tags?, description?, decision?, related?, code_paths?, root?)`: Scaffold a new ADR file in house OKF shape (quoted title/description, `aliases`, date-only `timestamp`). Unsupplied sections are written as `TODO(adr-graph)` markers that `validate` reports (signal while the ADR is `proposed`/`draft`/`seed`, defect otherwise).
 * `hover_context(file_path, root?)`: Return architectural context for a file path (matches against `code_paths` globs in ADR frontmatter).
-* `migrate_okf(dry_run?, root?)`: Migrate corpus to OKF v0.1 — adds type, converts date→timestamp, synthesizes descriptions, and deletes any catalog `index.md`. Dry-run by default. The graph is the ADR files. `validate` fails while an `index.md` remains.
+* `migrate_okf(dry_run?, root?)`: Migrate corpus to OKF v0.1 — adds type, converts date→timestamp, synthesizes descriptions. The default run does not delete a catalog `index.md` and is unsuccessful while one remains. `dry_run=False` deletes every catalog `index.md` and does not write a replacement. `validate` fails while one remains.
 * `audit_diff(files?, git_diff?, root?)`: Actively audit code changes or files against governing ADR invariants (`expect: present`, `expect: absent`).
 * `task_briefing(task, files?, root?)`: Synthesize an architectural briefing, invariant checklist, downstream blast radius, and neighborhood context for an implementation task.
 * `coverage(source_dirs?, churn_days?, root?)`: Comprehensive codebase governance coverage report, identifying subsystems, high-churn shadow architecture (ungoverned files with frequent git commits), and stale code paths.
@@ -209,7 +209,8 @@ adr-graph rename ADR-3 ADR-30 --apply                      # cascade renumber AD
 adr-graph drift                                            # find nodes where yaml edges and body links disagree
 adr-graph blast-radius ADR-3                               # find all transitive dependents of ADR-3
 adr-graph propose "Use PostgreSQL" "PostgreSQL spec"       # scaffold a new ADR file
-adr-graph migrate-okf --apply                              # migrate corpus to OKF (dry-run without --apply)
+adr-graph migrate-okf                                    # default does not delete a catalog index.md; non-zero while one remains
+adr-graph migrate-okf --apply                              # --apply deletes every catalog index.md
 ```
 
 Root resolution: explicit arg → `ADR_GRAPH_ROOT` → `./docs/adr`.

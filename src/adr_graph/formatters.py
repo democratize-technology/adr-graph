@@ -164,7 +164,10 @@ def format_validate(res: dict[str, Any]) -> ToolResult:
             
             if total_defects > 0:
                 c.Heading("⚠️ Active Defects", level=3)
-                with c.Tabs(default_value="broken" if broken_links else "okf"):
+                catalog_only = bool(catalogs) and not any(
+                    (broken_links, okf_viols, rec_breaks, orphans, dark_nodes)
+                )
+                with c.Tabs(default_value="catalog" if catalog_only else ("broken" if broken_links else "okf")):
                     if broken_links:
                         with c.Tab(value="broken", title=f"Broken Links ({len(broken_links)})"):
                             c.DataTable(

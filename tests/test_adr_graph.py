@@ -13,7 +13,9 @@ Corpus shape:
 """
 
 from __future__ import annotations
+
 import asyncio
+import json
 
 import textwrap
 from pathlib import Path
@@ -36,6 +38,54 @@ FILES = {
     "008-h.md": ("ADR-008", "accepted", "planned:\n  - ADR-100\n",
                  "# ADR-008\n\nRefs [[ADR-1]], [[ADR-99]], and planned [[ADR-100]].\n"),
 }
+
+
+def _clean_pair(root: Path) -> None:
+    """Two linked, typed decisions. Valid on its own."""
+    (root / "001-one.md").write_text(
+        "---\n"
+        "id: ADR-1\n"
+        "type: adr\n"
+        "title: One\n"
+        "description: The first decision.\n"
+        "status: accepted\n"
+        "timestamp: '2026-01-01T00:00:00Z'\n"
+        "related:\n"
+        "  - ADR-2\n"
+        "---\n\n"
+        "# One\n\n"
+        "See [Two](./002-two.md).\n",
+        encoding="utf-8",
+    )
+    (root / "002-two.md").write_text(
+        "---\n"
+        "id: ADR-2\n"
+        "type: adr\n"
+        "title: Two\n"
+        "description: The second decision.\n"
+        "status: accepted\n"
+        "timestamp: '2026-01-01T00:00:00Z'\n"
+        "related:\n"
+        "  - ADR-1\n"
+        "---\n\n"
+        "# Two\n\n"
+        "See [One](./001-one.md).\n",
+        encoding="utf-8",
+    )
+
+
+def _plant_catalogs(root: Path) -> tuple[Path, Path]:
+    top = root / "index.md"
+    top.write_text("Catalog [One](./001-one.md) and [[ADR-2]].\n", encoding="utf-8")
+    sub = root / "sub"
+    sub.mkdir()
+    nested = sub / "Index.md"
+    nested.write_text("Nested [Two](../002-two.md) and [[ADR-1]].\n", encoding="utf-8")
+    return top, nested
+
+
+def _edges(g: Graph) -> set[tuple[str, str]]:
+    return {(src, dst) for src, dests in g.out.items() for dst in dests}
 
 
 @pytest.fixture
@@ -674,14 +724,109 @@ def test_catalog_index_is_rot_and_migration_deletes_it(okf_corpus):
     assert planted.is_file() and nested.is_file()
     flagged = {c["file"]: c["changes"] for c in dry["changes"] if "index" in c["file"].lower()}
     assert flagged == {
-        "index.md": ["would remove catalog index"],
-        "nested/Index.md": ["would remove catalog index"],
+        "index.md": ["pending removal"],
+        "nested/Index.md": ["pending removal"],
     }
+    assert dry["ok"] is False
 
     applied = asyncio.run(mutate.migrate_okf(okf_corpus, dry_run=False))
     assert applied["ok"] is True
     assert not planted.exists() and not nested.exists()
     assert Graph.build(okf_corpus).report()["defects"]["catalog_index"] == []
+
+
+def test_clean_corpus_catalog_index_is_the_only_defect(tmp_path: Path):
+    """A valid corpus fails validate only while catalog index files exist."""
+    _clean_pair(tmp_path)
+    clean = Graph.build(tmp_path)
+    clean_report = clean.report()
+    assert clean_report["ok"] is True
+    assert clean_report["defects"]["catalog_index"] == []
+    edges = _edges(clean)
+
+    top, nested = _plant_catalogs(tmp_path)
+    top_bytes, nested_bytes = top.read_bytes(), nested.read_bytes()
+    g = Graph.build(tmp_path)
+    report = g.report()
+    assert report["ok"] is False
+    assert {row["path"] for row in report["defects"]["catalog_index"]} == {"index.md", "sub/Index.md"}
+    for kind, rows in report["defects"].items():
+        if kind != "catalog_index":
+            assert rows == [], kind
+    assert set(g.adrs) == {"ADR-1", "ADR-2"}
+    assert _edges(g) == edges
+
+    from adr_graph.formatters import format_validate
+
+    rendered = format_validate(report)
+    text = rendered.content[0].text
+    assert "`index.md`" in text and "`sub/Index.md`" in text
+    assert rendered.structured_content is not None
+
+    dry = asyncio.run(mutate.migrate_okf(tmp_path, dry_run=True))
+    assert dry["ok"] is False and dry["dry_run"] is True
+    assert "index_md" not in dry
+    assert top.read_bytes() == top_bytes and nested.read_bytes() == nested_bytes
+    pending = {c["file"]: c["changes"] for c in dry["changes"]}
+    assert pending["index.md"] == ["pending removal"]
+    assert pending["sub/Index.md"] == ["pending removal"]
+    assert all("removed" not in " ".join(c["changes"]) for c in dry["changes"])
+
+    applied = asyncio.run(mutate.migrate_okf(tmp_path, dry_run=False))
+    assert applied["ok"] is True
+    assert "index_md" not in applied
+    assert not top.exists() and not nested.exists()
+    assert not any(p.name.lower() == "index.md" for p in tmp_path.rglob("*"))
+    after = Graph.build(tmp_path).report()
+    assert after["defects"]["catalog_index"] == []
+    assert after["ok"] is True
+    assert "index.md" not in format_validate(after).content[0].text
+
+
+def test_migrate_apply_unsuccessful_when_delete_raises(tmp_path: Path, monkeypatch):
+    _clean_pair(tmp_path)
+    top, nested = _plant_catalogs(tmp_path)
+    real_unlink = Path.unlink
+
+    def refuse_catalog(self, *args, **kwargs):
+        if self.name.lower() == "index.md":
+            raise OSError("denied")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", refuse_catalog)
+    result = asyncio.run(mutate.migrate_okf(tmp_path, dry_run=False))
+    assert result["ok"] is False
+    assert top.is_file() and nested.is_file()
+    assert {err["file"] for err in result["removal_errors"]} == {"index.md", "sub/Index.md"}
+
+
+def test_cli_catalog_index_exits_and_usage(tmp_path: Path, capsys):
+    from adr_graph.__main__ import _cli, main
+
+    assert main(["-h"]) == 0
+    usage = capsys.readouterr().out
+    assert "--apply" in usage
+    assert "does not delete" in usage
+
+    _clean_pair(tmp_path)
+    _plant_catalogs(tmp_path)
+    assert _cli(["validate", str(tmp_path)]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert {row["path"] for row in report["defects"]["catalog_index"]} == {"index.md", "sub/Index.md"}
+
+    assert _cli(["migrate-okf", str(tmp_path)]) == 1
+    dry = json.loads(capsys.readouterr().out)
+    assert dry["ok"] is False
+    assert "pending removal" in json.dumps(dry)
+    assert (tmp_path / "index.md").is_file() and (tmp_path / "sub" / "Index.md").is_file()
+
+    assert _cli(["migrate-okf", "--apply", str(tmp_path)]) == 0
+    applied = json.loads(capsys.readouterr().out)
+    assert applied["ok"] is True
+    assert not (tmp_path / "index.md").exists()
+    assert not (tmp_path / "sub" / "Index.md").exists()
+    assert _cli(["validate", str(tmp_path)]) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
 
 
 def test_migrate_okf_field_ordering(okf_corpus):

@@ -17,7 +17,8 @@ With a subcommand, acts as a CLI (handy as a CI gate) — same logic, no MCP run
   adr-graph rename OLD NEW [--apply] [ROOT]
   adr-graph drift [ROOT]
   adr-graph propose TITLE [CONTEXT] [--tags a,b] [--description S] [--decision S] [--related ADR-1,ADR-2] [--code-paths p1,p2] [ROOT]
-  adr-graph migrate-okf [ROOT]
+  adr-graph migrate-okf [ROOT]                             # default does not delete a catalog index.md; exits non-zero while one remains
+  adr-graph migrate-okf --apply [ROOT]                     # --apply deletes every catalog index.md
   adr-graph okf-conformance [ROOT]                         # OKF v0.1 conformance report
   adr-graph audit [FILES...]                               # verify code changes against governing ADR invariants
   adr-graph briefing TASK [FILES...]                       # synthesize architectural context briefing for a task
@@ -321,8 +322,9 @@ def _cli(argv: list[str]) -> int:
     if cmd == "migrate-okf":
         root = rest[0] if rest else None
         from . import mutate
-        _emit(asyncio.run(mutate.migrate_okf(resolve_root(root), dry_run=not apply)))
-        return 0
+        result = asyncio.run(mutate.migrate_okf(resolve_root(root), dry_run=not apply))
+        _emit(result)
+        return 0 if result.get("ok") else 1
     if cmd == "audit":
         from .auditor import audit_diff
         files_to_check = files_arg + [f for f in rest if not f.startswith("--")]

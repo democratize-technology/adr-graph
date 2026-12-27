@@ -576,9 +576,10 @@ def _synthesize_description(body: str) -> str:
 async def migrate_okf(root: Path, dry_run: bool = True, ctx: Any = None) -> dict[str, Any]:
     """Migrate ADR corpus to OKF v0.1 conformance.
 
-    Ensures type fields, converts date→timestamp, synthesizes missing
-    descriptions, and deletes any catalog ``index.md``. Dry-run by default.
-    The corpus is the ADR files themselves.
+    Ensures type fields, converts date→timestamp, and synthesizes missing
+    descriptions. The default run does not delete. It is unsuccessful while
+    any catalog ``index.md`` remains. ``dry_run=False`` deletes every such
+    file and does not write a replacement. The corpus is the ADR files.
     """
     from .parser import catalog_index_files
 
@@ -634,12 +635,15 @@ async def migrate_okf(root: Path, dry_run: bool = True, ctx: Any = None) -> dict
     for index_path in catalog_index_files(root):
         rel = index_path.relative_to(root).as_posix()
         if dry_run:
-            file_changes.append({"file": rel, "changes": ["would remove catalog index"]})
+            file_changes.append({"file": rel, "changes": ["pending removal"]})
             continue
         try:
             index_path.unlink()
         except OSError as exc:
             removal_errors.append({"file": rel, "error": str(exc)})
+            continue
+        if index_path.exists():
+            removal_errors.append({"file": rel, "error": "catalog index still present"})
             continue
         file_changes.append({"file": rel, "changes": ["removed catalog index"]})
 
@@ -647,9 +651,13 @@ async def migrate_okf(root: Path, dry_run: bool = True, ctx: Any = None) -> dict
     from .graph import Graph
     g = Graph.build(root, progress_cb=progress_cb, log_cb=log_cb)
     conformance = g.okf_conformance()
+    still_present = [p.relative_to(root).as_posix() for p in catalog_index_files(root)]
+    for rel in still_present:
+        if not any(err["file"] == rel for err in removal_errors):
+            removal_errors.append({"file": rel, "error": "catalog index still present"})
 
     return {
-        "ok": not removal_errors,
+        "ok": not still_present and not removal_errors,
         "dry_run": dry_run,
         "files_changed": len(file_changes),
         "changes": file_changes,
