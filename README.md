@@ -173,7 +173,7 @@ Tools:
 * `blast_radius(adr, root?)`: Downstream transitive dependencies.
 * `propose_adr(title, status?, context?, tags?, description?, decision?, related?, code_paths?, root?)`: Scaffold a new ADR file in house OKF shape (quoted title/description, `aliases`, date-only `timestamp`). Unsupplied sections are written as `TODO(adr-graph)` markers that `validate` reports (signal while the ADR is `proposed`/`draft`/`seed`, defect otherwise).
 * `hover_context(file_path, root?)`: Return architectural context for a file path (matches against `code_paths` globs in ADR frontmatter).
-* `migrate_okf(dry_run?, root?)`: Migrate corpus to OKF v0.1 — adds type, converts date→timestamp, synthesizes descriptions. Dry-run by default. The graph is the ADR files; this does not write `index.md`.
+* `migrate_okf(dry_run?, root?)`: Migrate corpus to OKF v0.1 — adds type, converts date→timestamp, synthesizes descriptions, and deletes any catalog `index.md`. Dry-run by default. The graph is the ADR files. `validate` fails while an `index.md` remains.
 * `audit_diff(files?, git_diff?, root?)`: Actively audit code changes or files against governing ADR invariants (`expect: present`, `expect: absent`).
 * `task_briefing(task, files?, root?)`: Synthesize an architectural briefing, invariant checklist, downstream blast radius, and neighborhood context for an implementation task.
 * `coverage(source_dirs?, churn_days?, root?)`: Comprehensive codebase governance coverage report, identifying subsystems, high-churn shadow architecture (ungoverned files with frequent git commits), and stale code paths.

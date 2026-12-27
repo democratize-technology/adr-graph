@@ -412,7 +412,8 @@ async def propose_adr(
 @mcp.tool(app=True, task=True)
 async def migrate_okf(ctx: Context = CurrentContext(), dry_run: bool = True, root: Path = Depends(get_root)) -> ToolResult:
     """Migrate the ADR corpus to OKF v0.1 conformance. Ensures type fields, converts
-    date→timestamp, synthesizes descriptions. Does not write an index file. Dry-run by default. Returns self-navigable Markdown containing JSON-LD."""
+    date→timestamp, synthesizes descriptions, and deletes any catalog index.md.
+    Validate fails while one remains. Dry-run by default. Returns self-navigable Markdown containing JSON-LD."""
     res = await mutate.migrate_okf(root, ctx=ctx, dry_run=dry_run)
     return format_mutation(res, "Migrate OKF Conformance", "Migrate corpus to OKF v0.1 specification.")
 

@@ -234,6 +234,20 @@ def parse_file(path: Path, log_cb: Callable[[str, str], None] | None = None) -> 
     return adr
 
 
+_NOT_ADR_NAMES = {"readme.md", "index.md", "log.md", "policy.md"}
+# A flat catalog is not a decision. The graph is the ADR files.
+_CATALOG_INDEX_NAMES = {"index.md"}
+
+
+def catalog_index_files(root: Path) -> list[Path]:
+    """Every ``index.md`` under ``root``. These files are not nodes."""
+    try:
+        paths = sorted(root.rglob("*.md"))
+    except OSError:
+        return []
+    return [p for p in paths if p.is_file() and p.name.lower() in _CATALOG_INDEX_NAMES]
+
+
 def parse_dir(
     root: Path,
     progress_cb: Callable[[int, int, str], None] | None = None,
@@ -250,7 +264,7 @@ def parse_dir(
     stem_ids: dict[str, str] = {}  # every parsed file, duplicates included
     md_files = []
     for path in sorted(root.rglob("*.md")):
-        if path.name.lower() in {"readme.md", "index.md", "log.md", "policy.md"}:
+        if path.name.lower() in _NOT_ADR_NAMES:
             continue
         md_files.append(path)
         

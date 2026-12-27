@@ -37,6 +37,10 @@ def format_validate(res: dict[str, Any]) -> ToolResult:
         heading = f"#### ⚠️ New Defects Since `{baseline}`\n" if baseline else "#### ⚠️ Defects Found\n"
         md += heading
         defects = active_defects
+        if defects.get("catalog_index"):
+            md += "\n**Catalog index (not a decision; delete it):**\n"
+            for x in defects["catalog_index"]:
+                md += f"- `{x['path']}`\n"
         if defects.get("duplicate_id"):
             md += "\n**Duplicate IDs:**\n"
             for x in defects["duplicate_id"]:
@@ -129,6 +133,7 @@ def format_validate(res: dict[str, Any]) -> ToolResult:
     dup_ids = active_defects.get("duplicate_id", []) or []
     missing_sibs = active_defects.get("sibling_root_missing", []) or []
     unfilled = active_defects.get("unfilled_scaffolds", []) or []
+    catalogs = active_defects.get("catalog_index", []) or []
 
     total_defects = (
         len(broken_links)
@@ -140,6 +145,7 @@ def format_validate(res: dict[str, Any]) -> ToolResult:
         + len(dup_ids)
         + len(missing_sibs)
         + len(unfilled)
+        + len(catalogs)
     )
     
     with PrefabApp(title="ADR Validation Dashboard") as app:
@@ -201,6 +207,14 @@ def format_validate(res: dict[str, Any]) -> ToolResult:
                                     c.DataTableColumn(key="adr", header="Orphan ADR", sortable=True),
                                 ],
                                 rows=[{"adr": o} for o in orphans]
+                            )
+                    if catalogs:
+                        with c.Tab(value="catalog", title=f"Catalog Index ({len(catalogs)})"):
+                            c.DataTable(
+                                columns=[
+                                    c.DataTableColumn(key="path", header="Path"),
+                                ],
+                                rows=catalogs,
                             )
                     if dark_nodes:
                         with c.Tab(value="dark_nodes", title=f"Unresolved Links ({len(dark_nodes)})"):

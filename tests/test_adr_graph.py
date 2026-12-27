@@ -656,12 +656,32 @@ def test_migrate_okf_description_synthesis(okf_corpus):
     assert "Redis" in adr2.description or "sub-millisecond" in adr2.description
 
 
-def test_migrate_okf_does_not_write_index(okf_corpus):
-    """A flat catalog is not part of the graph. Migration must not create or rewrite one."""
-    preexisting = okf_corpus / "index.md"
-    preexisting.write_text("leave this alone\n", encoding="utf-8")
-    asyncio.run(mutate.migrate_okf(okf_corpus, dry_run=False))
-    assert preexisting.read_text(encoding="utf-8") == "leave this alone\n"
+def test_catalog_index_is_rot_and_migration_deletes_it(okf_corpus):
+    """index.md is not a node. It fails validate, and migration removes it."""
+    planted = okf_corpus / "index.md"
+    planted.write_text("---\nokf_version: '0.1'\n---\n# Architecture Decision Records\n", encoding="utf-8")
+    nested_dir = okf_corpus / "nested"
+    nested_dir.mkdir()
+    nested = nested_dir / "Index.md"
+    nested.write_text("catalog\n", encoding="utf-8")
+
+    before = Graph.build(okf_corpus).report()
+    assert before["ok"] is False
+    assert {row["path"] for row in before["defects"]["catalog_index"]} == {"index.md", "nested/Index.md"}
+    assert all(adr.path.name.lower() != "index.md" for adr in Graph.build(okf_corpus).adrs.values())
+
+    dry = asyncio.run(mutate.migrate_okf(okf_corpus, dry_run=True))
+    assert planted.is_file() and nested.is_file()
+    flagged = {c["file"]: c["changes"] for c in dry["changes"] if "index" in c["file"].lower()}
+    assert flagged == {
+        "index.md": ["would remove catalog index"],
+        "nested/Index.md": ["would remove catalog index"],
+    }
+
+    applied = asyncio.run(mutate.migrate_okf(okf_corpus, dry_run=False))
+    assert applied["ok"] is True
+    assert not planted.exists() and not nested.exists()
+    assert Graph.build(okf_corpus).report()["defects"]["catalog_index"] == []
 
 
 def test_migrate_okf_field_ordering(okf_corpus):

@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import Policy, load_policy, sibling_root_index
-from .parser import ADR, parse_dir, resolve_aliases
+from .parser import ADR, catalog_index_files, parse_dir, resolve_aliases
 
 _SAFE_GIT_REF = re.compile(r"^[A-Za-z0-9._/@~^{}-]+$")
 _GIT_ENV_SCRUB = frozenset(
@@ -102,6 +102,7 @@ class Graph:
     sibling_index: dict[str, list[str]] = field(default_factory=dict)
     missing_sibling_roots: list[str] = field(default_factory=list)
     duplicate_ids: dict[str, list[Path]] = field(default_factory=dict)
+    catalog_indexes: list[Path] = field(default_factory=list)
     _cross_root: list[tuple[str, str]] = field(default_factory=list)
 
     @classmethod
@@ -125,6 +126,7 @@ class Graph:
             sibling_index=sib_index,
             missing_sibling_roots=sib_missing,
             duplicate_ids=dups,
+            catalog_indexes=catalog_index_files(root),
         )
         resolve_aliases(adrs, frozenset(sib_index))
         nodes = set(adrs)
@@ -528,7 +530,7 @@ class Graph:
     _ROT = (
         "broken_dead_links", "reciprocity_breaks", "okf_violations", "dark_nodes",
         "cross_repo_bleeds", "undischarged_scopes", "duplicate_id",
-        "sibling_root_missing", "unfilled_scaffolds",
+        "sibling_root_missing", "unfilled_scaffolds", "catalog_index",
     )
 
     def sibling_collisions(self) -> list[tuple[str, list[str]]]:
@@ -613,6 +615,9 @@ class Graph:
             for k, v in sorted(self.duplicate_ids.items())
         ]
         d["sibling_root_missing"] = list(self.missing_sibling_roots)
+        d["catalog_index"] = [
+            {"path": _rel_posix(p, self.root)} for p in self.catalog_indexes
+        ]
         rep["signals"]["shared_ids_with_sibling_roots"] = [
             {"id": n, "paths": paths} for n, paths in self.sibling_collisions()
         ]

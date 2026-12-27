@@ -577,9 +577,11 @@ async def migrate_okf(root: Path, dry_run: bool = True, ctx: Any = None) -> dict
     """Migrate ADR corpus to OKF v0.1 conformance.
 
     Ensures type fields, converts date→timestamp, synthesizes missing
-    descriptions. Dry-run by default. The corpus is the ADR files themselves;
-    this does not write a catalog index.
+    descriptions, and deletes any catalog ``index.md``. Dry-run by default.
+    The corpus is the ADR files themselves.
     """
+    from .parser import catalog_index_files
+
     progress_cb, log_cb = get_ctx_callbacks(ctx)
     adrs = parse_dir(root, progress_cb=progress_cb, log_cb=log_cb)
     file_changes: list[dict[str, Any]] = []
@@ -628,16 +630,30 @@ async def migrate_okf(root: Path, dry_run: bool = True, ctx: Any = None) -> dict
     if ctx:
         await ctx.report_progress(total, total)
 
+    removal_errors: list[dict[str, str]] = []
+    for index_path in catalog_index_files(root):
+        rel = index_path.relative_to(root).as_posix()
+        if dry_run:
+            file_changes.append({"file": rel, "changes": ["would remove catalog index"]})
+            continue
+        try:
+            index_path.unlink()
+        except OSError as exc:
+            removal_errors.append({"file": rel, "error": str(exc)})
+            continue
+        file_changes.append({"file": rel, "changes": ["removed catalog index"]})
+
     # Build conformance summary
     from .graph import Graph
     g = Graph.build(root, progress_cb=progress_cb, log_cb=log_cb)
     conformance = g.okf_conformance()
 
     return {
-        "ok": True,
+        "ok": not removal_errors,
         "dry_run": dry_run,
         "files_changed": len(file_changes),
         "changes": file_changes,
+        "removal_errors": removal_errors,
         "conformance": conformance,
     }
 
