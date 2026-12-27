@@ -573,44 +573,12 @@ def _synthesize_description(body: str) -> str:
     return ""
 
 
-def _generate_index(root: Path, adrs: dict) -> str:
-    """Generate an OKF §6 index.md with §11 version declaration.
-
-    Per §11 the root index.md is the one place frontmatter is permitted
-    in an index file, specifically to declare okf_version.
-    """
-    parts = ["---\nokf_version: '0.1'\n---\n"]
-    parts.append("# Architecture Decision Records\n")
-    by_status: dict[str, list] = {}
-    for adr in sorted(adrs.values(), key=lambda a: a.num):
-        s = adr.status or "uncategorized"
-        by_status.setdefault(s, []).append(adr)
-    status_order = ["accepted", "proposed", "draft", "deprecated", "superseded", "rejected"]
-    for status in status_order:
-        group = by_status.pop(status, [])
-        if group:
-            parts.append(f"\n## {status.title()}\n")
-            for a in group:
-                desc = f" - {a.description}" if a.description else ""
-                # Convert path to POSIX style for markdown links
-                rel_path = a.path.relative_to(root).as_posix()
-                parts.append(f"* [{a.title}](./{rel_path}){desc}")
-    for status, group in sorted(by_status.items()):
-        if group:
-            parts.append(f"\n## {status.title()}\n")
-            for a in group:
-                desc = f" - {a.description}" if a.description else ""
-                rel_path = a.path.relative_to(root).as_posix()
-                parts.append(f"* [{a.title}](./{rel_path}){desc}")
-    parts.append("")
-    return "\n".join(parts)
-
-
 async def migrate_okf(root: Path, dry_run: bool = True, ctx: Any = None) -> dict[str, Any]:
     """Migrate ADR corpus to OKF v0.1 conformance.
 
     Ensures type fields, converts date→timestamp, synthesizes missing
-    descriptions, generates index.md. Dry-run by default.
+    descriptions. Dry-run by default. The corpus is the ADR files themselves;
+    this does not write a catalog index.
     """
     progress_cb, log_cb = get_ctx_callbacks(ctx)
     adrs = parse_dir(root, progress_cb=progress_cb, log_cb=log_cb)
@@ -660,16 +628,6 @@ async def migrate_okf(root: Path, dry_run: bool = True, ctx: Any = None) -> dict
     if ctx:
         await ctx.report_progress(total, total)
 
-    # Generate index.md
-    index_path = root / "index.md"
-    index_existed = index_path.exists()
-    if not dry_run:
-        # Re-parse to pick up any written changes
-        adrs = parse_dir(root, progress_cb=progress_cb, log_cb=log_cb)
-    index_content = _generate_index(root, adrs)
-    if not dry_run:
-        index_path.write_text(index_content, encoding="utf-8")
-
     # Build conformance summary
     from .graph import Graph
     g = Graph.build(root, progress_cb=progress_cb, log_cb=log_cb)
@@ -680,7 +638,6 @@ async def migrate_okf(root: Path, dry_run: bool = True, ctx: Any = None) -> dict
         "dry_run": dry_run,
         "files_changed": len(file_changes),
         "changes": file_changes,
-        "index_md": "would update" if dry_run else ("updated" if index_existed else "created"),
         "conformance": conformance,
     }
 

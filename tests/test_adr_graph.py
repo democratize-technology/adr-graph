@@ -611,7 +611,7 @@ def test_migrate_okf_dry_run(okf_corpus):
     assert result["ok"] is True
     assert result["dry_run"] is True
     assert result["files_changed"] >= 2  # at least ADR-3 and ADR-5 need changes
-    assert result["index_md"] == "would update"
+    assert "index_md" not in result
     # Verify files were NOT modified
     text = (okf_corpus / "003-legacy.md").read_text()
     assert "date:" in text  # original 'date' field still there
@@ -638,12 +638,9 @@ def test_migrate_okf_apply(okf_corpus):
     assert "type:" in text5
     assert "id:" in text5
 
-    # index.md should be generated
-    index_path = okf_corpus / "index.md"
-    assert index_path.exists()
-    index_text = index_path.read_text()
-    assert "# Architecture Decision Records" in index_text
-    assert "## Accepted" in index_text
+    # The corpus is the ADR files. Migration must not invent a catalog index.
+    assert "index.md" not in [f.name for f in okf_corpus.iterdir()]
+    assert "index_md" not in result
 
     # Conformance should improve
     assert result["conformance"]["okf_version"] == "0.1"
@@ -659,15 +656,12 @@ def test_migrate_okf_description_synthesis(okf_corpus):
     assert "Redis" in adr2.description or "sub-millisecond" in adr2.description
 
 
-def test_migrate_okf_index_generation(okf_corpus):
-    """Migration generates OKF §6 index.md with progressive disclosure."""
+def test_migrate_okf_does_not_write_index(okf_corpus):
+    """A flat catalog is not part of the graph. Migration must not create or rewrite one."""
+    preexisting = okf_corpus / "index.md"
+    preexisting.write_text("leave this alone\n", encoding="utf-8")
     asyncio.run(mutate.migrate_okf(okf_corpus, dry_run=False))
-    index_text = (okf_corpus / "index.md").read_text()
-    # Should group by status
-    assert "## Accepted" in index_text
-    assert "## Proposed" in index_text or "## Draft" in index_text
-    # Should have links to ADR files
-    assert ".md)" in index_text  # markdown links to files
+    assert preexisting.read_text(encoding="utf-8") == "leave this alone\n"
 
 
 def test_migrate_okf_field_ordering(okf_corpus):
